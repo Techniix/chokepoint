@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Chokepoint
+Comment=Hardware bottleneck finder — GPU/PCIe, storage, network telemetry
+Exec=/home/drewrechis/src/chokepoint/dist/chokepoint-linux-x86_64/chokepoint-gui
+Icon=chokepoint
+Terminal=false
+Categories=System;Monitor;
+Keywords=hardware;gpu;pcie;bottleneck;telemetry;monitor;
+StartupWMClass=chokepoint-gui

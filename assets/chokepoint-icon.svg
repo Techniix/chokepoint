@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#161925"/>
+      <stop offset="1" stop-color="#0F111A"/>
+    </linearGradient>
+    <linearGradient id="heat" x1="292" y1="0" x2="366" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#D95B5B" stop-opacity="0"/>
+      <stop offset="0.28" stop-color="#D95B5B" stop-opacity="0.9"/>
+      <stop offset="0.42" stop-color="#D95B5B" stop-opacity="1"/>
+      <stop offset="1" stop-color="#E86A6A" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="chan" x1="366" y1="0" x2="486" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E86A6A"/>
+      <stop offset="0.35" stop-color="#C94F4F"/>
+      <stop offset="1" stop-color="#C94F4F" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFB020" stop-opacity="0.55"/>
+      <stop offset="0.45" stop-color="#E86A3A" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#D95B5B" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <filter id="core" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="2"/>
+    </filter>
+    <clipPath id="bgclip">
+      <rect x="16" y="16" width="480" height="480" rx="104"/>
+    </clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="url(#bg)" stroke="#262B3D" stroke-width="2"/>
+
+  <g clip-path="url(#bgclip)">
+    <g opacity="0.55">
+      <line x1="76" y1="16" x2="76" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="136" y1="16" x2="136" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="196" y1="16" x2="196" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="256" y1="16" x2="256" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="316" y1="16" x2="316" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="376" y1="16" x2="376" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="436" y1="16" x2="436" y2="496" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="76" x2="496" y2="76" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="136" x2="496" y2="136" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="196" x2="496" y2="196" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="256" x2="496" y2="256" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="316" x2="496" y2="316" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="376" x2="496" y2="376" stroke="#1D2233" stroke-width="1.5"/>
+      <line x1="16" y1="436" x2="496" y2="436" stroke="#1D2233" stroke-width="1.5"/>
+    </g>
+
+    <!-- three constant-width lanes, symmetric, no crossings; they end under the opaque heat zone -->
+    <g fill="none" stroke-linecap="butt">
+      <path d="M -14,140 C 170,140 250,212 326,238" stroke="#5B8DEF" stroke-width="52"/>
+      <path d="M -14,256 L 326,256" stroke="#4FB3A5" stroke-width="52"/>
+      <path d="M -14,372 C 170,372 250,300 326,274" stroke="#79C0E8" stroke-width="52"/>
+    </g>
+
+    <!-- heat zone: mouth matches the lane union (+3px), walls hug the lane edges,
+         then a steep valve pinch to the 24px neck. Nothing protrudes, nothing bulges. -->
+    <path d="M 294,200 C 310,202 320,205 328,210 C 342,218 354,230 366,244
+             L 366,268 C 354,282 342,294 328,302 C 320,307 310,310 294,312 Z"
+          fill="url(#heat)"/>
+
+    <ellipse cx="367" cy="256" rx="88" ry="70" fill="url(#glow)"/>
+
+    <!-- downstream: flares wider than the neck, cools and fades before the border -->
+    <path d="M 366,244 L 396,234 L 486,234 L 486,278 L 396,278 L 366,268 Z" fill="url(#chan)" filter="url(#soft)" opacity="0.5"/>
+    <path d="M 366,244 L 396,234 L 486,234 L 486,278 L 396,278 L 366,268 Z" fill="url(#chan)"/>
+
+    <ellipse cx="367" cy="256" rx="12" ry="16" fill="#FFF0D9" opacity="0.97" filter="url(#core)"/>
+  </g>
+</svg>
