@@ -144,6 +144,21 @@ pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
         });
     }
 
+    // --- Active PCIe AER (Drew 12-11): crimson strictly for ACTIVE errors —
+    // uncorrectable delta > 0. Below-max links are informational (lane table),
+    // never banner-worthy by themselves (bifurcation / ASPM downclocking). ---
+    for l in &snap.lanes {
+        if l.aer_uncorrectable > 0 {
+            hits.push(BottleneckHit {
+                score: 1.0,
+                text: format!(
+                    "PCIe AER uncorrectable on {} ({})",
+                    l.bdf, l.device
+                ),
+            });
+        }
+    }
+
     // --- NIC link saturation (per direction, full-duplex rule applies) ---
     for n in &snap.nets {
         if n.speed_mbps > 0 && n.up {
@@ -263,6 +278,31 @@ mod tests {
         let (hits2, banner2) = evaluate(&s2);
         assert_eq!(hits2.len(), 1);
         assert!(banner2.contains("nvme0n1 read/write bound"));
+    }
+
+    #[test]
+    fn aer_uncorrectable_is_critical() {
+        let mut s = empty_snap();
+        s.lanes.push(PcieLane {
+            bdf: "0000:41:00.0".into(),
+            kind: "GPU".into(),
+            device: "V100".into(),
+            aer_uncorrectable: 2,
+            ..Default::default()
+        });
+        let (hits, banner) = evaluate(&s);
+        assert_eq!(hits.len(), 1);
+        assert!(banner.contains("AER uncorrectable"));
+        // below-max alone is NOT a hit (informational per Drew 12-11)
+        let mut s2 = empty_snap();
+        s2.lanes.push(PcieLane {
+            bdf: "0000:42:00.0".into(),
+            kind: "GPU".into(),
+            below_max: true,
+            ..Default::default()
+        });
+        let (hits2, _) = evaluate(&s2);
+        assert!(hits2.is_empty());
     }
 
     #[test]
