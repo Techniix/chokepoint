@@ -1,0 +1,15 @@
+[package]
+name = "chokepoint-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "chokepoint"
+path = "src/main.rs"
+
+[dependencies]
+chokepoint-core = { workspace = true }
+clap = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

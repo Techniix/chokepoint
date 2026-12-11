@@ -1,0 +1,282 @@
+//! Live bottleneck engine: compare observed transfers against device ceilings.
+//!
+//! RULES (Drew, 12-11 — keep verbatim):
+//! - PCIe is FULL-DUPLEX: GPU links are evaluated PER DIRECTION as max(rx, tx)
+//!   against the link ceiling, so a balanced bidirectional transfer does not
+//!   false-flag at 50% per direction.
+//! - NVMe NAND controllers SHARE internal bandwidth: there, read+write are
+//!   SUMMED against ~85% of the link ceiling (practical sustained fraction).
+use crate::types::{BottleneckHit, Snapshot};
+
+/// Effective unidirectional ceiling MB/s per PCIe gen x lanes
+/// (128b/130b encoding: Gen3 ≈ 984.6 MB/s/lane, doubling per gen).
+pub fn pcie_ceiling_mbs(gen: u32, width: u32) -> f64 {
+    let per_lane = match gen {
+        1 => 250.0,
+        2 => 500.0,
+        3 => 984.6,
+        4 => 1969.0,
+        5 => 3938.0,
+        6 => 7563.0,
+        _ => return 0.0,
+    };
+    per_lane * width as f64
+}
+
+/// "Gen3 x4" -> (3, 4)
+pub fn parse_link(link: &str) -> (u32, u32) {
+    let gen = link
+        .strip_prefix("Gen")
+        .and_then(|r| {
+            r.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    let width = link
+        .split('x')
+        .nth(1)
+        .map(|r| {
+            r.trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (gen, width)
+}
+
+pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
+    let mut hits: Vec<BottleneckHit> = Vec::new();
+
+    // --- GPU PCIe: per-direction max(rx,tx) vs ceiling (Drew's full-duplex rule) ---
+    for g in &snap.gpus {
+        let (gen, width) = parse_link(&g.pcie_link);
+        let ceiling = pcie_ceiling_mbs(gen, width);
+        if ceiling > 0.0 {
+            let (dir, rate) = if g.pcie_rx_mbs >= g.pcie_tx_mbs {
+                ("RX", g.pcie_rx_mbs)
+            } else {
+                ("TX", g.pcie_tx_mbs)
+            };
+            let pct = rate / ceiling * 100.0;
+            if pct >= 80.0 {
+                hits.push(BottleneckHit {
+                    score: (pct / 100.0).min(1.5),
+                    text: format!(
+                        "PCIe {} {} saturated on GPU{} ({:.0}% link)",
+                        g.pcie_link, dir, g.index, pct
+                    ),
+                });
+            }
+        }
+        let t = &g.throttle;
+        if t.contains("thermal") || t.contains("power-cap") || t.contains("hw-slowdown") || t.contains("power-brake")
+        {
+            hits.push(BottleneckHit {
+                score: 0.9,
+                text: format!("GPU{} throttled ({t})", g.index),
+            });
+        }
+        if g.sm_util_pct >= 92 && g.mem_util_pct >= 85 {
+            hits.push(BottleneckHit {
+                score: 0.7,
+                text: format!(
+                    "GPU{} compute+HBM bound (SM {}%, mem {}%)",
+                    g.index, g.sm_util_pct, g.mem_util_pct
+                ),
+            });
+        }
+    }
+
+    // --- Storage: SUM read+write vs ~85% of link ceiling (shared NAND internals) ---
+    for d in &snap.disks {
+        let (gen, width) = parse_link(&d.link);
+        let ceiling = pcie_ceiling_mbs(gen, width);
+        if ceiling > 0.0 {
+            let total = d.read_mbs + d.write_mbs;
+            let pct = total / (ceiling * 0.85) * 100.0;
+            if pct >= 100.0 {
+                hits.push(BottleneckHit {
+                    score: (pct / 100.0).min(1.5),
+                    text: format!("{} read/write bound ({:.0}% of practical link)", d.dev, pct),
+                });
+            }
+        }
+        if d.await_ms >= 25.0 && d.util_pct >= 90.0 {
+            hits.push(BottleneckHit {
+                score: 0.8,
+                text: format!(
+                    "{} queue/latency bound (await {:.0} ms, util {:.0}%)",
+                    d.dev, d.await_ms, d.util_pct
+                ),
+            });
+        }
+    }
+
+    // --- Memory / CPU / IO PSI stalls ---
+    let m = &snap.memory;
+    if m.psi_full_avg10 >= 5.0 {
+        hits.push(BottleneckHit {
+            score: (m.psi_full_avg10 / 20.0).min(1.5),
+            text: format!("Host RAM stall (PSI full {:.1}%)", m.psi_full_avg10),
+        });
+    } else if m.psi_some_avg10 >= 25.0 {
+        hits.push(BottleneckHit {
+            score: (m.psi_some_avg10 / 50.0).min(1.0),
+            text: format!("Host RAM pressure (PSI some {:.1}%)", m.psi_some_avg10),
+        });
+    }
+    let c = &snap.cpu;
+    if c.psi_full_avg10 >= 10.0 {
+        hits.push(BottleneckHit {
+            score: 0.85,
+            text: format!("CPU saturated (PSI full {:.1}%)", c.psi_full_avg10),
+        });
+    }
+    if c.io_psi_full_avg10 >= 10.0 {
+        hits.push(BottleneckHit {
+            score: 0.85,
+            text: format!("I/O stall (PSI io full {:.1}%)", c.io_psi_full_avg10),
+        });
+    }
+
+    // --- NIC link saturation (per direction, full-duplex rule applies) ---
+    for n in &snap.nets {
+        if n.speed_mbps > 0 && n.up {
+            let ceiling_mbs = n.speed_mbps as f64 * 125.0; // Mbps -> MB/s
+            let pct = n.rx_mbs.max(n.tx_mbs) / ceiling_mbs * 100.0;
+            if pct >= 90.0 {
+                hits.push(BottleneckHit {
+                    score: (pct / 100.0).min(1.5),
+                    text: format!("NIC {} link saturated ({:.0}%)", n.iface, pct),
+                });
+            }
+        }
+    }
+
+    // DDR rule: DISABLED in M1 — no amd_df/uncore PMU on this kernel and
+    // perf_event_paranoid=4 gates it anyway. M2 wires the STREAM-measured
+    // ceiling, then compares aggregate churn against measured peak.
+
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(2);
+    let banner = if hits.is_empty() {
+        "Idle / Unconstrained".to_string()
+    } else {
+        hits.iter()
+            .map(|h| h.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    (hits, banner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::*;
+
+    #[test]
+    fn ceilings() {
+        assert!((pcie_ceiling_mbs(3, 16) - 15753.6).abs() < 1.0);
+        assert!((pcie_ceiling_mbs(3, 4) - 3938.4).abs() < 1.0);
+        assert!((pcie_ceiling_mbs(4, 16) - 31504.0).abs() < 1.0);
+        assert_eq!(pcie_ceiling_mbs(0, 16), 0.0);
+    }
+
+    #[test]
+    fn link_parsing() {
+        assert_eq!(parse_link("Gen3 x4"), (3, 4));
+        assert_eq!(parse_link("Gen4 x16"), (4, 16));
+        assert_eq!(parse_link("n/a"), (0, 0));
+    }
+
+    fn empty_snap() -> Snapshot {
+        Snapshot {
+            interval_ms: 500,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn idle_banner() {
+        let s = empty_snap();
+        let (hits, banner) = evaluate(&s);
+        assert!(hits.is_empty());
+        assert_eq!(banner, "Idle / Unconstrained");
+    }
+
+    #[test]
+    fn gpu_pcie_per_direction_not_summed() {
+        // Drew's rule: 50% RX + 50% TX on Gen3 x16 must NOT flag (sum would be 100%).
+        let mut s = empty_snap();
+        s.gpus.push(GpuSample {
+            index: 2,
+            pcie_link: "Gen3 x16".into(),
+            pcie_rx_mbs: 7800.0, // ~50% of 15753
+            pcie_tx_mbs: 7800.0,
+            ..Default::default()
+        });
+        let (hits, _) = evaluate(&s);
+        assert!(hits.is_empty(), "balanced bidirectional must not false-flag");
+
+        // 85% one direction MUST flag.
+        let mut s2 = empty_snap();
+        s2.gpus.push(GpuSample {
+            index: 2,
+            pcie_link: "Gen3 x16".into(),
+            pcie_rx_mbs: 13400.0,
+            pcie_tx_mbs: 100.0,
+            ..Default::default()
+        });
+        let (hits2, banner2) = evaluate(&s2);
+        assert_eq!(hits2.len(), 1);
+        assert!(banner2.contains("RX saturated on GPU2"));
+    }
+
+    #[test]
+    fn nvme_summed_vs_practical_ceiling() {
+        // Gen3 x4: ceiling 3938 MB/s, practical 85% = 3348. Sum 3000 -> no flag.
+        let mut s = empty_snap();
+        s.disks.push(DiskSample {
+            dev: "nvme0n1".into(),
+            link: "Gen3 x4".into(),
+            read_mbs: 1500.0,
+            write_mbs: 1500.0,
+            ..Default::default()
+        });
+        let (hits, _) = evaluate(&s);
+        assert!(hits.is_empty());
+        // Sum 3400 -> flags.
+        let mut s2 = empty_snap();
+        s2.disks.push(DiskSample {
+            dev: "nvme0n1".into(),
+            link: "Gen3 x4".into(),
+            read_mbs: 2000.0,
+            write_mbs: 1400.0,
+            ..Default::default()
+        });
+        let (hits2, banner2) = evaluate(&s2);
+        assert_eq!(hits2.len(), 1);
+        assert!(banner2.contains("nvme0n1 read/write bound"));
+    }
+
+    #[test]
+    fn psi_and_throttle() {
+        let mut s = empty_snap();
+        s.memory.psi_full_avg10 = 12.0;
+        s.gpus.push(GpuSample {
+            index: 1,
+            throttle: "hw-thermal".into(),
+            ..Default::default()
+        });
+        let (hits, banner) = evaluate(&s);
+        assert_eq!(hits.len(), 2); // top-2 cap
+        assert!(banner.contains("GPU1 throttled"));
+        assert!(banner.contains("Host RAM stall"));
+    }
+}
