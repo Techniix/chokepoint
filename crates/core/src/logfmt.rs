@@ -185,7 +185,7 @@ pub fn write_snapshot_md(snap: &Snapshot, base: &str) -> std::io::Result<()> {
             l.bdf,
             l.kind,
             l.device,
-            l.numa,
+            crate::units::fmt_numa(l.numa as i64),
             l.cur_gen,
             l.cur_width,
             l.max_gen,

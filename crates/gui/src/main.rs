@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chokepoint_core::theme;
 use chokepoint_core::types::{GpuSample, Snapshot};
-use chokepoint_core::units::{fmt_bytes, fmt_mbs, fmt_temp, TempUnit};
+use chokepoint_core::units::{fmt_bytes, fmt_mbs, fmt_numa, fmt_temp, TempUnit};
 use chokepoint_core::{logfmt, spawn, Config, SharedState};
 use eframe::egui;
 use egui_plot::{Line, Legend, Plot, PlotPoints};
@@ -249,8 +249,10 @@ impl eframe::App for App {
                         Some(s) => {
                             let score =
                                 s.bottlenecks.iter().map(|h| h.score).fold(0.0f64, f64::max);
-                            let saturated =
-                                score >= 0.95 || s.gpus.iter().any(|g| !g.throttle.is_empty());
+                            // Fix #3: informational throttles (gpu-idle & co)
+                            // must not paint the banner crimson on an idle box.
+                            let saturated = score >= 0.95
+                                || s.gpus.iter().any(|g| theme::is_real_throttle(&g.throttle));
                             (s.banner.as_str(), theme::state_color(score, saturated))
                         }
                     };
@@ -510,7 +512,8 @@ fn gpu_table(ui: &mut egui::Ui, s: &Snapshot, u: TempUnit) {
             }
             ui.end_row();
             for gp in &s.gpus {
-                let throttled = !gp.throttle.is_empty();
+                // Fix #3: crimson only for real throttles; gpu-idle shows muted.
+                let real_throttle = theme::is_real_throttle(&gp.throttle);
                 let link = if !gp.pcie_link_max.is_empty() && gp.pcie_link_max != gp.pcie_link {
                     format!("{} (max {})", gp.pcie_link, gp.pcie_link_max)
                 } else {
@@ -532,8 +535,8 @@ fn gpu_table(ui: &mut egui::Ui, s: &Snapshot, u: TempUnit) {
                     theme::TEXT,
                 ));
                 ui.label(cell(link, theme::TEXT_MUTED));
-                let th = if throttled { gp.throttle.as_str() } else { "-" };
-                let tc = if throttled { theme::CRITICAL } else { theme::TEXT_MUTED };
+                let th = if gp.throttle.is_empty() { "-" } else { gp.throttle.as_str() };
+                let tc = if real_throttle { theme::CRITICAL } else { theme::TEXT_MUTED };
                 ui.label(cell(th, tc));
                 ui.end_row();
             }
@@ -626,7 +629,7 @@ fn lane_table(ui: &mut egui::Ui, s: &Snapshot) {
             ui.label(cell(l.bdf.clone(), theme::TEXT_MUTED));
             ui.label(cell(format!("{:<5}", l.kind), theme::TEXT));
             ui.label(cell(trunc(&l.device, 30), theme::TEXT));
-            ui.label(cell(format!("{:>4}", l.numa), theme::TEXT));
+            ui.label(cell(format!("{:>4}", fmt_numa(l.numa as i64)), theme::TEXT));
             ui.label(cell(format!("Gen{} x{}", l.cur_gen, l.cur_width), theme::TEXT));
             ui.label(cell(format!("Gen{} x{}", l.max_gen, l.max_width), theme::TEXT_MUTED));
             ui.label(cell(format!("{:<11}", state), scol));

@@ -50,6 +50,15 @@ pub fn state_color(score: f64, saturated: bool) -> Rgb {
     }
 }
 
+/// Crimson throttle semantics — Drew's Fix #3 (12-11): crimson is for REAL
+/// throttle reasons only. gpu-idle / app-clocks / sync-boost are
+/// informational (muted), never crimson — the GUI header used to treat ANY
+/// non-empty throttle string as saturated, painting an idle box crimson forever.
+pub fn is_real_throttle(th: &str) -> bool {
+    !th.is_empty()
+        && (th.contains("thermal") || th.contains("power") || th.contains("hw-slowdown"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +86,18 @@ mod tests {
         assert_eq!(state_color(0.85, false), WARN);
         assert_eq!(state_color(0.3, true), CRITICAL);
         assert_eq!(state_color(0.99, true), CRITICAL);
+    }
+
+    #[test]
+    fn real_throttle_split() {
+        assert!(!is_real_throttle(""));
+        assert!(!is_real_throttle("gpu-idle"));
+        assert!(!is_real_throttle("app-clocks"));
+        assert!(!is_real_throttle("sync-boost"));
+        assert!(is_real_throttle("hw-thermal"));
+        assert!(is_real_throttle("sw-thermal"));
+        assert!(is_real_throttle("hw-slowdown"));
+        assert!(is_real_throttle("hw-power-brake"));
+        assert!(is_real_throttle("sw-power-cap"));
     }
 }

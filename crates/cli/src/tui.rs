@@ -70,9 +70,8 @@ fn util_color(pct: u32) -> theme::Rgb {
     }
 }
 fn throttled(g: &GpuSample) -> bool {
-    g.throttle.contains("thermal")
-        || g.throttle.contains("power")
-        || g.throttle.contains("hw-slowdown")
+    // Single source: theme::is_real_throttle (Fix #3, 12-11). Semantics unchanged.
+    theme::is_real_throttle(&g.throttle)
 }
 
 // ---------- app + terminal lifecycle ----------
