@@ -13,7 +13,13 @@ const IOWAIT: usize = 4;
 pub struct CpuCounters {
     pub per_core: Vec<[u64; N]>,
     pub ctxt: u64,
+    /// avg-MHz cache: /proc/cpuinfo is 76 KB on a 48-thread EPYC and parsing
+    /// it every tick measured 1.4 ms — cache 2 s (clock display granularity).
+    pub mhz: f32,
+    pub mhz_ts_ms: u128,
 }
+
+const MHZ_CACHE_MS: u128 = 2_000;
 
 pub fn parse_stat(content: &str) -> CpuCounters {
     let mut c = CpuCounters::default();
@@ -94,9 +100,10 @@ pub fn sample(
     prev: &Option<CpuCounters>,
     interval_ms: u64,
     pkg_temp: Option<i32>,
+    now_ms: u128,
 ) -> (CpuSample, CpuCounters) {
     let content = fs::read_to_string("/proc/stat").unwrap_or_default();
-    let cur = parse_stat(&content);
+    let mut cur = parse_stat(&content);
     let mut per_core_pct = Vec::new();
     if let Some(p) = prev.as_ref() {
         for (i, c) in cur.per_core.iter().enumerate() {
@@ -114,9 +121,18 @@ pub fn sample(
         .unwrap_or(0.0);
     let (cpu_some, cpu_full) = psi_avg10("/proc/pressure/cpu");
     let (io_some, io_full) = psi_avg10("/proc/pressure/io");
+    // avg MHz: 2 s TTL (see CpuCounters).
+    let (mhz, mhz_ts) = match prev.as_ref() {
+        Some(p) if p.mhz_ts_ms > 0 && now_ms.saturating_sub(p.mhz_ts_ms) < MHZ_CACHE_MS => {
+            (p.mhz, p.mhz_ts_ms)
+        }
+        _ => (avg_mhz(), now_ms),
+    };
+    cur.mhz = mhz;
+    cur.mhz_ts_ms = mhz_ts;
     let s = CpuSample {
         per_core_pct,
-        avg_mhz: avg_mhz(),
+        avg_mhz: mhz,
         pkg_temp_c: pkg_temp.unwrap_or(crate::units::TEMP_NA),
         load_1: l1,
         load_5: l5,

@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chokepoint-core",
  "clap",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libloading",
@@ -696,10 +696,11 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chokepoint-core",
  "eframe",
+ "egui_plot",
 ]
 
 [[package]]
@@ -1148,6 +1149,17 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "winit",
+]
+
+[[package]]
+name = "egui_plot"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8dca4871c15d51aadb79534dcf51a8189e5de3426ee7b465eb7db9a0a81ea67"
+dependencies = [
+ "ahash",
+ "egui",
+ "emath",
 ]
 
 [[package]]

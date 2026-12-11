@@ -1,7 +1,15 @@
 //! Process attribution: per-proc CPU %, RSS, disk R/W MB/s (/proc/<pid>/io),
 //! GPU VRAM join. /proc/<pid>/io for other users' processes is root-only —
 //! those degrade to 0 silently (badged once at startup).
-use std::collections::HashMap;
+//!
+//! CPU-cost control (Drew 12-11 — GUI at 2 Hz must not burn a core):
+//! /proc/<pid>/stat is read for EVERY pid (that is the top-N ranking input and
+//! it is one cheap read), but /proc/<pid>/io — the expensive one, EACCES for
+//! most pids — is read only for candidates: GPU-holding processes, the top-96
+//! by CPU, and anything io-active last tick. Non-candidates carry their last
+//! real io counters forward WITH their original timestamp, so a rate computed
+//! after re-entry is an honest average over the whole gap, never a spike.
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use crate::types::{GpuSample, ProcSample};
@@ -9,10 +17,16 @@ use crate::types::{GpuSample, ProcSample};
 #[derive(Clone, Copy, Default)]
 pub struct ProcPrev {
     pub ticks: u64,
+    pub ts_ms: u128, // timestamp of `ticks` — refreshed every tick
     pub read_bytes: u64,
     pub write_bytes: u64,
-    pub ts_ms: u128,
+    pub io_ts_ms: u128, // timestamp of the io counters — only when actually read
+    pub io_active: bool, // non-zero io delta last tick
 }
+
+/// Candidates for the per-tick /proc/<pid>/io read, beyond GPU holders and
+/// last-tick io-active processes: the top-N by CPU.
+const IO_CANDIDATE_TOP_N: usize = 96;
 
 pub fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
@@ -65,56 +79,116 @@ pub fn sample(
     }
     let hz = 100.0; // USER_HZ is always 100 on Linux
     let ps = page_size();
-    let mut cur = HashMap::new();
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return (out, cur);
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name.parse::<u32>() else { continue };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some((comm, ticks, rss_pages)) = parse_stat(&stat) else {
-            continue;
-        };
-        let (rb, wb) = read_io(pid).unwrap_or((0, 0));
-        cur.insert(
-            pid,
-            ProcPrev {
+
+    // ---- pass 1: /proc/<pid>/stat for every pid (ranking input) ----
+    struct Row {
+        pid: u32,
+        comm: String,
+        ticks: u64,
+        rss_kb: u64,
+        cpu_pct: f32,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((comm, ticks, rss_pages)) = parse_stat(&stat) else {
+                continue;
+            };
+            let pv = prev.get(&pid).copied();
+            let dt_s = pv
+                .map(|p| ((now_ms.saturating_sub(p.ts_ms)) as f64) / 1000.0)
+                .unwrap_or(0.0);
+            let cpu_pct = match pv {
+                Some(p) if dt_s > 0.0 => {
+                    ((ticks.saturating_sub(p.ticks)) as f64 / (dt_s * hz) * 100.0) as f32
+                }
+                _ => 0.0,
+            };
+            rows.push(Row {
+                pid,
+                comm,
                 ticks,
+                rss_kb: rss_pages * ps / 1024,
+                cpu_pct,
+            });
+        }
+    }
+
+    // ---- pass 2: /proc/<pid>/io for candidates only ----
+    let mut candidates: HashSet<u32> = vram.keys().copied().collect();
+    let mut by_cpu: Vec<usize> = (0..rows.len()).collect();
+    by_cpu.sort_by(|&a, &b| rows[b].cpu_pct.total_cmp(&rows[a].cpu_pct));
+    for &i in by_cpu.iter().take(IO_CANDIDATE_TOP_N) {
+        candidates.insert(rows[i].pid);
+    }
+    for (pid, p) in prev.iter() {
+        if p.io_active {
+            candidates.insert(*pid);
+        }
+    }
+
+    let mut cur = HashMap::with_capacity(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pv = prev.get(&row.pid).copied();
+        let (rb, wb, io_ts, io_active) = if candidates.contains(&row.pid) {
+            match read_io(row.pid) {
+                Some((rb, wb)) => {
+                    let active =
+                        pv.map(|p| rb > p.read_bytes || wb > p.write_bytes).unwrap_or(false);
+                    (rb, wb, now_ms, active)
+                }
+                // unreadable (EACCES/ENOENT): carry forward and let it fall out
+                // of the candidate set — repeated EACCES reads are pure waste.
+                None => match pv {
+                    Some(p) => (p.read_bytes, p.write_bytes, p.io_ts_ms, false),
+                    None => (0, 0, 0, false),
+                },
+            }
+        } else {
+            // carry forward: last real counters + their original timestamp
+            match pv {
+                Some(p) => (p.read_bytes, p.write_bytes, p.io_ts_ms, p.io_active),
+                None => (0, 0, 0, false),
+            }
+        };
+        cur.insert(
+            row.pid,
+            ProcPrev {
+                ticks: row.ticks,
+                ts_ms: now_ms,
                 read_bytes: rb,
                 write_bytes: wb,
-                ts_ms: now_ms,
+                io_ts_ms: io_ts,
+                io_active,
             },
         );
-        let p = prev.get(&pid).copied();
-        let dt_s = p
-            .map(|pv| ((now_ms.saturating_sub(pv.ts_ms)) as f64) / 1000.0)
-            .unwrap_or(0.0);
-        let cpu_pct = match p {
-            Some(pv) if dt_s > 0.0 => {
-                ((ticks.saturating_sub(pv.ticks)) as f64 / (dt_s * hz) * 100.0) as f32
-            }
-            _ => 0.0,
+        let io_dt_s = if io_ts > 0 {
+            (now_ms.saturating_sub(io_ts)) as f64 / 1000.0
+        } else {
+            0.0
         };
-        let (r_mbs, w_mbs) = match p {
-            Some(pv) if dt_s > 0.0 => (
-                (rb.saturating_sub(pv.read_bytes)) as f64 / dt_s / 1e6,
-                (wb.saturating_sub(pv.write_bytes)) as f64 / dt_s / 1e6,
+        let (r_mbs, w_mbs) = match pv {
+            Some(p) if io_dt_s > 0.0 && p.io_ts_ms > 0 => (
+                (rb.saturating_sub(p.read_bytes)) as f64 / io_dt_s / 1e6,
+                (wb.saturating_sub(p.write_bytes)) as f64 / io_dt_s / 1e6,
             ),
             _ => (0.0, 0.0),
         };
-        let (v, idxs) = vram.get(&pid).cloned().unwrap_or((0, Vec::new()));
+        let (v, idxs) = vram.get(&row.pid).cloned().unwrap_or((0, Vec::new()));
         out.push(ProcSample {
-            pid,
-            name: comm,
-            cpu_pct,
-            rss_kb: rss_pages * ps / 1024,
+            pid: row.pid,
+            name: row.comm,
+            cpu_pct: row.cpu_pct,
+            rss_kb: row.rss_kb,
             read_mbs: r_mbs,
             write_mbs: w_mbs,
             gpu_vram_bytes: v,

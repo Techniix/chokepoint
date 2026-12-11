@@ -1,9 +1,15 @@
-//! hwmon temperature scan: NVMe controller temps + CPU package temp (k10temp/coretemp).
-//! All readable without root on this kernel.
+/// hwmon temperature scan: NVMe controller temps + CPU package temp (k10temp/coretemp).
+/// All readable without root on this kernel.
+///
+/// NOTE (measured 12-11): some hwmon sensors are SLOW to read on this kernel —
+/// NVMe temp1_input measured 0.7-1.1 ms per read. The collector caches the
+/// whole scan for 2 s (temperature display granularity); temps change on the
+/// scale of seconds, not milliseconds.
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct HwmonScan {
     /// "nvme0" -> deg C
     pub nvme: HashMap<String, i32>,

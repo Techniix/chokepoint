@@ -35,8 +35,11 @@ struct Prev {
     disk: HashMap<String, storage::DiskPrev>,
     cpu: Option<cpu::CpuCounters>,
     net: HashMap<String, net::NetPrev>,
+    net_static: HashMap<String, net::IfaceStatic>,
     proc: HashMap<u32, processes::ProcPrev>,
     aer: HashMap<String, pci::AerPrev>,
+    lane_static: HashMap<String, pci::LaneStatic>,
+    lane_scan_ms: u128,
     churn: HashMap<String, u64>,
 }
 
@@ -46,7 +49,12 @@ pub struct Collector {
     prev: Prev,
     host: Option<HostInfo>,
     degraded: Vec<String>,
+    /// hwmon scan cache (some sensors measure 0.7-1.1 ms per read — 12-11).
+    hwmon_cache: Option<(u128, hwmon::HwmonScan)>,
 }
+
+/// hwmon scan TTL — temperature display granularity, not ms granularity.
+const HWMON_CACHE_MS: u128 = 2_000;
 
 impl Collector {
     pub fn new(cfg: &Config) -> Collector {
@@ -80,6 +88,7 @@ impl Collector {
             prev: Prev::default(),
             host: None,
             degraded,
+            hwmon_cache: None,
         }
     }
 
@@ -138,7 +147,14 @@ impl Collector {
     pub fn sample_once(&mut self) -> Snapshot {
         let t0 = now_ms();
         let interval = self.cfg.interval_ms;
-        let hw = hwmon::scan();
+        let hw = match &self.hwmon_cache {
+            Some((ts, h)) if t0.saturating_sub(*ts) < HWMON_CACHE_MS => h.clone(),
+            _ => {
+                let h = hwmon::scan();
+                self.hwmon_cache = Some((t0, h.clone()));
+                h
+            }
+        };
 
         let mut gpus = Vec::new();
         if let Some(n) = &self.nvml {
@@ -149,6 +165,29 @@ impl Collector {
             if !self.degraded.iter().any(|d| d.starts_with("NVLink throughput")) {
                 self.degraded
                     .push("NVLink throughput counters: N/A on this driver/GPU (link state shown)".to_string());
+            }
+        }
+        // PCIe throughput source badge (once the first field-value probe lands):
+        // cumulative 64-bit counters are the wrap-proof path (Drew 12-11).
+        if let Some(n) = &self.nvml {
+            match n.pcie_cumulative_source() {
+                Some(true) => {
+                    if !self.degraded.iter().any(|d| d.starts_with("PCIe byte counters")) {
+                        self.degraded.push(
+                            "PCIe byte counters: cumulative 64-bit (NVML fields 197/198) — 115% clamp armed; noise-dominated counters read 0; devices without the fields use an 8 s legacy window"
+                                .to_string(),
+                        );
+                    }
+                }
+                Some(false) => {
+                    if !self.degraded.iter().any(|d| d.starts_with("PCIe byte counters")) {
+                        self.degraded.push(
+                            "PCIe byte counters: legacy 20 ms window only (no cumulative fields on this driver) — 8 s slow-cycle sampling, 115% clamp armed"
+                                .to_string(),
+                        );
+                    }
+                }
+                None => {}
             }
         }
 
@@ -162,11 +201,12 @@ impl Collector {
         self.prev.disk = new_disk;
         let (memory, churn) = memory::sample_mem(interval, Some(&self.prev.churn));
         self.prev.churn = churn;
-        let (cpu_s, new_cpu) = cpu::sample(&self.prev.cpu, interval, hw.cpu_pkg);
+        let (cpu_s, new_cpu) = cpu::sample(&self.prev.cpu, interval, hw.cpu_pkg, t0);
         self.prev.cpu = Some(new_cpu);
-        let (nets, new_net) = net::sample(&mut self.prev.net, interval);
+        let (nets, new_net) = net::sample(&mut self.prev.net, &mut self.prev.net_static, interval, t0);
         self.prev.net = new_net;
-        let (lanes, new_aer) = pci::sample(&mut self.prev.aer, &gpu_names);
+        let (lanes, new_aer) =
+            pci::sample(&mut self.prev.aer, &mut self.prev.lane_static, &mut self.prev.lane_scan_ms, &gpu_names, t0);
         self.prev.aer = new_aer;
         // Join lane link state into GPU samples (bottleneck engine needs it).
         // BDFs are case-insensitive: sysfs is lowercase, NVML busIdLegacy is upper.
@@ -188,8 +228,39 @@ impl Collector {
                 g.pcie_link_max = mx.clone();
             }
         }
+        // Counter-wrap guard (Drew 12-11, live P100 run): drop impossible
+        // samples (>115% of the physical link ceiling) so wrapped counters can
+        // never hijack the bottleneck banner. Physical ceiling = max
+        // negotiated gen/width; current link as fallback.
+        let mut wrap_dropped: Vec<u32> = Vec::new();
+        for g in gpus.iter_mut() {
+            let ceil_src = if g.pcie_link_max.is_empty() {
+                &g.pcie_link
+            } else {
+                &g.pcie_link_max
+            };
+            let (gen, width) = bottleneck::parse_link(ceil_src);
+            let ceiling = bottleneck::pcie_ceiling_mbs(gen, width);
+            let (rx, tx, dropped) = bottleneck::clamp_pcie_rates(g.pcie_rx_mbs, g.pcie_tx_mbs, ceiling);
+            g.pcie_rx_mbs = rx;
+            g.pcie_tx_mbs = tx;
+            if dropped {
+                wrap_dropped.push(g.index);
+            }
+        }
         let (procs, new_proc) = processes::sample(&mut self.prev.proc, t0, &gpus);
         self.prev.proc = new_proc;
+
+        // Wrap-guard badge is per-tick only (a capability badge would persist
+        // forever in self.degraded; this one disappears when the anomaly stops).
+        let mut degraded = self.degraded.clone();
+        if !wrap_dropped.is_empty() {
+            let ids: Vec<String> = wrap_dropped.iter().map(|i| format!("GPU{i}")).collect();
+            degraded.push(format!(
+                "PCIe wrap guard: dropped impossible sample (>115% link ceiling) on {}",
+                ids.join(", ")
+            ));
+        }
 
         let mut snap = Snapshot {
             ts_ms: t0,
@@ -204,7 +275,7 @@ impl Collector {
             procs,
             bottlenecks: Vec::new(),
             banner: String::new(),
-            degraded: self.degraded.clone(),
+            degraded,
         };
         let (hits, banner) = bottleneck::evaluate(&snap);
         snap.bottlenecks = hits;
@@ -220,6 +291,11 @@ pub struct SharedState {
     pub logger: Mutex<Option<Logger>>,
     pub stop: AtomicBool,
     pub cfg: Mutex<Config>,
+    /// Called from the collector thread after every snapshot push. The GUI sets
+    /// this to `ctx.request_repaint()` so repaints are event-driven (only when
+    /// new data lands) instead of a continuous per-frame repaint loop — the
+    /// M1 GUI burned ~24-28% CPU that way (Drew 12-11 live run).
+    pub on_data: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SharedState {
@@ -230,7 +306,14 @@ impl SharedState {
             logger: Mutex::new(None),
             stop: AtomicBool::new(false),
             cfg: Mutex::new(cfg.clone()),
+            on_data: Mutex::new(None),
         })
+    }
+
+    pub fn set_on_data(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut g) = self.on_data.lock() {
+            *g = Some(f);
+        }
     }
 
     pub fn set_interval(&self, ms: u64) {
@@ -281,6 +364,12 @@ pub fn spawn(shared: Arc<SharedState>) -> JoinHandle<()> {
             if let Ok(mut lg) = shared.logger.lock() {
                 if let Some(l) = lg.as_mut() {
                     let _ = l.write(&snap);
+                }
+            }
+            // Event-driven UI repaint hook (GUI sets this to request_repaint).
+            if let Ok(cb) = shared.on_data.lock() {
+                if let Some(f) = cb.as_ref() {
+                    f();
                 }
             }
             if let Some(dur) = cfg.duration_s {

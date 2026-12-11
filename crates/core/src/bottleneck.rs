@@ -49,6 +49,27 @@ pub fn parse_link(link: &str) -> (u32, u32) {
     (gen, width)
 }
 
+/// Counter-wrap guard (Drew 12-11, live P100 run): a single PCIe sample above
+/// this fraction of the link's PHYSICAL ceiling is impossible — it is a
+/// wrapped/garbage counter read (209.45 GB/s = 1330% of a Gen3 x16 link was
+/// observed via the legacy 20 ms-window nvmlDeviceGetPcieThroughput). Such
+/// samples are dropped (zeroed) so they can never hijack the bottleneck
+/// banner. The cumulative NVML field counters (collect/nvml.rs) are the
+/// primary defense; this clamp is the source-agnostic backstop.
+pub const PCIE_CLAMP_FACTOR: f64 = 1.15;
+
+/// Returns (rx, tx, dropped). `dropped` is true when either rate exceeded the
+/// clamp ceiling and was zeroed.
+pub fn clamp_pcie_rates(rx: f64, tx: f64, ceiling_mbs: f64) -> (f64, f64, bool) {
+    if ceiling_mbs > 0.0
+        && (rx > ceiling_mbs * PCIE_CLAMP_FACTOR || tx > ceiling_mbs * PCIE_CLAMP_FACTOR)
+    {
+        (0.0, 0.0, true)
+    } else {
+        (rx, tx, false)
+    }
+}
+
 pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
     let mut hits: Vec<BottleneckHit> = Vec::new();
 
@@ -318,5 +339,37 @@ mod tests {
         assert_eq!(hits.len(), 2); // top-2 cap
         assert!(banner.contains("GPU1 throttled"));
         assert!(banner.contains("Host RAM stall"));
+    }
+
+    #[test]
+    fn pcie_wrap_clamp() {
+        // Gen3 x16 = 15753.6 MB/s; clamp at 115% = 18116.6
+        let ceil = pcie_ceiling_mbs(3, 16);
+        // The live P100 spike: 209.45 GB/s -> dropped, zeroed.
+        let (rx, tx, dropped) = clamp_pcie_rates(209_450.0, 12.0, ceil);
+        assert!(dropped);
+        assert_eq!((rx, tx), (0.0, 0.0));
+        // Just under the clamp passes through untouched.
+        let (rx, tx, dropped) = clamp_pcie_rates(18_000.0, 5.0, ceil);
+        assert!(!dropped);
+        assert_eq!(rx, 18_000.0);
+        // Unknown ceiling (0) never drops — nothing to clamp against.
+        let (rx, _, dropped) = clamp_pcie_rates(1e9, 0.0, 0.0);
+        assert!(!dropped);
+        assert_eq!(rx, 1e9);
+        // Dropped sample must not flag the banner (the whole point).
+        let mut s = empty_snap();
+        s.gpus.push(GpuSample {
+            index: 6,
+            pcie_link: "Gen3 x16".into(),
+            pcie_link_max: "Gen3 x16".into(),
+            ..Default::default()
+        });
+        let (rx, tx, _) = clamp_pcie_rates(209_450.0, 0.0, ceil);
+        s.gpus[0].pcie_rx_mbs = rx;
+        s.gpus[0].pcie_tx_mbs = tx;
+        let (hits, banner) = evaluate(&s);
+        assert!(hits.is_empty(), "wrapped sample must not reach the banner");
+        assert_eq!(banner, "Idle / Unconstrained");
     }
 }
