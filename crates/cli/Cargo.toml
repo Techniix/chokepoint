@@ -13,3 +13,4 @@ chokepoint-core = { workspace = true }
 clap = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+serde_json = { workspace = true }

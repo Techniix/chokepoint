@@ -45,7 +45,8 @@ fn width_of(s: &str) -> u32 {
 
 fn device_name(p: &Path, kind: &str, gpu_names: &HashMap<String, String>, bdf: &str) -> String {
     match kind {
-        "GPU" => gpu_names.get(bdf).cloned().unwrap_or_else(|| "GPU".into()),
+        // gpu_names keys are lowercased at construction; sysfs bdf is lowercase.
+        "GPU" => gpu_names.get(&bdf.to_lowercase()).cloned().unwrap_or_else(|| "GPU".into()),
         "NVMe" => {
             if let Ok(sub) = fs::read_dir(p.join("nvme")) {
                 for e in sub.flatten() {

@@ -6,6 +6,7 @@ pub mod collect;
 pub mod config;
 pub mod logfmt;
 pub mod ring;
+pub mod theme;
 pub mod types;
 pub mod units;
 

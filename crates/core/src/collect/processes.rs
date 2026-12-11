@@ -125,11 +125,18 @@ pub fn sample(
                 .join(","),
         });
     }
-    // Keep the top 64 offenders by CPU + IO activity (table display budget).
+    // Keep top-64 offenders by CPU + IO activity, PLUS every GPU-holding
+    // process (idle sidecars like whisper/bge/kokoro would otherwise truncate
+    // out of the top-N and lose their VRAM attribution).
     let score = |p: &ProcSample| p.cpu_pct + (p.read_mbs + p.write_mbs) as f32;
-    out.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    out.truncate(64);
-    (out, cur)
+    let (gpu_holders, mut others): (Vec<ProcSample>, Vec<ProcSample>) =
+        out.into_iter().partition(|p| p.gpu_vram_bytes > 0);
+    others.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    others.truncate(64);
+    let mut final_list = gpu_holders;
+    final_list.extend(others);
+    final_list.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    (final_list, cur)
 }
 
 #[cfg(test)]

@@ -155,7 +155,7 @@ impl Collector {
         let gpu_names: HashMap<String, String> = gpus
             .iter()
             .filter(|g| !g.pci_bdf.is_empty())
-            .map(|g| (g.pci_bdf.clone(), g.name.clone()))
+            .map(|g| (g.pci_bdf.to_lowercase(), g.name.clone()))
             .collect();
 
         let (disks, new_disk) = storage::sample(&mut self.prev.disk, interval, &hw);
@@ -168,6 +168,26 @@ impl Collector {
         self.prev.net = new_net;
         let (lanes, new_aer) = pci::sample(&mut self.prev.aer, &gpu_names);
         self.prev.aer = new_aer;
+        // Join lane link state into GPU samples (bottleneck engine needs it).
+        // BDFs are case-insensitive: sysfs is lowercase, NVML busIdLegacy is upper.
+        let lane_links: HashMap<String, (String, String)> = lanes
+            .iter()
+            .map(|l| {
+                (
+                    l.bdf.to_lowercase(),
+                    (
+                        format!("Gen{} x{}", l.cur_gen, l.cur_width),
+                        format!("Gen{} x{}", l.max_gen, l.max_width),
+                    ),
+                )
+            })
+            .collect();
+        for g in gpus.iter_mut() {
+            if let Some((cur, mx)) = lane_links.get(&g.pci_bdf.to_lowercase()) {
+                g.pcie_link = cur.clone();
+                g.pcie_link_max = mx.clone();
+            }
+        }
         let (procs, new_proc) = processes::sample(&mut self.prev.proc, t0, &gpus);
         self.prev.proc = new_proc;
 
