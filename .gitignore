@@ -1,3 +1,5 @@
 target/
 *.jsonl
 *.csv
+dist/chokepoint-linux-x86_64/
+dist/*.tar.gz
