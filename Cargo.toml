@@ -6,7 +6,7 @@ members = ["crates/core", "crates/cli", "crates/gui"]
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-repository = "internal"
+repository = "https://github.com/drewrechis/chokepoint"
 
 [workspace.dependencies]
 chokepoint-core = { path = "crates/core" }
