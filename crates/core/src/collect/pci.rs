@@ -45,7 +45,7 @@ pub fn class_kind(class_hex: &str) -> &'static str {
 }
 
 /// AER sysfs files list "CounterName value" lines; summing numeric tokens is
-/// format-robust. First sample reports since-boot totals (counters start at 0).
+/// format-robust.
 fn aer_sum(p: &Path) -> u64 {
     fs::read_to_string(p)
         .map(|c| {
@@ -54,6 +54,15 @@ fn aer_sum(p: &Path) -> u64 {
                 .sum()
         })
         .unwrap_or(0)
+}
+
+/// Compare bandwidth, not gen*width: Gen3 x8 is half of Gen4 x8 although 3*8 is
+/// 75% of 4*8, and Gen2 x8 is slower than Gen4 x4 although 2*8 == 4*4.
+pub fn is_below_max(gen: u32, width: u32, max_gen: u32, max_width: u32) -> bool {
+    use crate::bottleneck::pcie_ceiling_mbs;
+    max_gen > 0
+        && max_width > 0
+        && pcie_ceiling_mbs(gen, width) < pcie_ceiling_mbs(max_gen, max_width) * 0.99
 }
 
 fn width_of(s: &str) -> u32 {
@@ -88,7 +97,7 @@ fn device_name(p: &Path, kind: &str, gpu_names: &HashMap<String, String>, bdf: &
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(0);
                     return if sp >= 10_000 {
-                        format!("{n} ({sp}G)")
+                        format!("{n} ({}G)", sp / 1000)
                     } else {
                         n
                     };
@@ -161,7 +170,12 @@ pub fn sample(
         let cur_w = fs::read_to_string(p.join("current_link_width")).unwrap_or_default();
         let corr = aer_sum(&p.join("aer_dev_correctable"));
         let unc = aer_sum(&p.join("aer_dev_nonfatal")) + aer_sum(&p.join("aer_dev_fatal"));
-        let pa = prev_aer.get(bdf).copied().unwrap_or_default();
+        // First sight of a device is the baseline: errors logged earlier in this
+        // boot are history, not an ACTIVE fault.
+        let pa = prev_aer.get(bdf).copied().unwrap_or(AerPrev {
+            correctable: corr,
+            uncorrectable: unc,
+        });
         cur.insert(
             bdf.clone(),
             AerPrev {
@@ -171,7 +185,7 @@ pub fn sample(
         );
         let g = gen_from_gts(&cur_s);
         let w = width_of(&cur_w);
-        let below = st.max_gen > 0 && st.max_width > 0 && g * w < st.max_gen * st.max_width;
+        let below = is_below_max(g, w, st.max_gen, st.max_width);
         out.push(PcieLane {
             aer_correctable: corr.saturating_sub(pa.correctable),
             aer_uncorrectable: unc.saturating_sub(pa.uncorrectable),
@@ -207,8 +221,10 @@ mod tests {
     #[test]
     fn below_max_logic() {
         // Gen4-capable device negotiated at Gen3 x4 -> below max
-        assert!(3 * 4 < 4 * 4);
-        assert!(3 * 4 < 3 * 8);
-        assert!(3 * 4 == 3 * 4); // not below
+        assert!(is_below_max(3, 4, 4, 4));
+        assert!(is_below_max(3, 4, 3, 8));
+        assert!(!is_below_max(3, 4, 3, 4));
+        assert!(is_below_max(2, 8, 4, 4)); // same gen*width, half the bandwidth
+        assert!(!is_below_max(0, 0, 0, 0)); // unknown
     }
 }

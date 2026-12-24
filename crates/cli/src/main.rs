@@ -81,7 +81,7 @@ fn main() {
         let _ = col.sample_once(); // delta baseline
         std::thread::sleep(Duration::from_millis(cfg.interval_ms));
         let snap = col.sample_once();
-        if let Err(e) = logfmt::write_snapshot_md(&snap, base) {
+        if let Err(e) = logfmt::write_snapshot_md(&snap, base, cfg.temp_unit) {
             eprintln!("snapshot write failed: {e}");
             std::process::exit(1);
         }

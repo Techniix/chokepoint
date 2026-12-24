@@ -54,9 +54,11 @@ pub fn state_color(score: f64, saturated: bool) -> Rgb {
 /// throttle reasons only. gpu-idle / app-clocks / sync-boost are
 /// informational (muted), never crimson — the GUI header used to treat ANY
 /// non-empty throttle string as saturated, painting an idle box crimson forever.
+/// sw-power-cap is excluded as well: GPUs run into it by design under full load.
+/// The bottleneck engine reports it separately as "at power limit".
 pub fn is_real_throttle(th: &str) -> bool {
     !th.is_empty()
-        && (th.contains("thermal") || th.contains("power") || th.contains("hw-slowdown"))
+        && (th.contains("thermal") || th.contains("power-brake") || th.contains("hw-slowdown"))
 }
 
 #[cfg(test)]
@@ -98,6 +100,7 @@ mod tests {
         assert!(is_real_throttle("sw-thermal"));
         assert!(is_real_throttle("hw-slowdown"));
         assert!(is_real_throttle("hw-power-brake"));
-        assert!(is_real_throttle("sw-power-cap"));
+        assert!(!is_real_throttle("sw-power-cap"));
+        assert!(is_real_throttle("sw-power-cap,hw-thermal"));
     }
 }

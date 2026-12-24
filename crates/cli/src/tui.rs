@@ -85,7 +85,7 @@ pub struct App {
 pub fn run(shared: &Arc<SharedState>) -> io::Result<()> {
     let mut app = App {
         view: 0,
-        unit: TempUnit::Fahrenheit,
+        unit: shared.cfg.lock().map(|c| c.temp_unit).unwrap_or_default(),
         note: String::new(),
     };
     crossterm::terminal::enable_raw_mode()?;
@@ -534,8 +534,8 @@ fn view_mem_cpu_net(
                 "Swap {} used of {}   churn in {} out {}   NUMA nodes {}",
                 fmt_bytes(m.swap_total - m.swap_free),
                 fmt_bytes(m.swap_total),
-                fmt_mbs(m.pgpgin_kbs / 1000.0),
-                fmt_mbs(m.pgpgout_kbs / 1000.0),
+                fmt_mbs(m.pgpgin_kbs * 1024.0 / 1e6),
+                fmt_mbs(m.pgpgout_kbs * 1024.0 / 1e6),
                 m.numa_nodes
             ),
             fg(theme::TEXT_MUTED),

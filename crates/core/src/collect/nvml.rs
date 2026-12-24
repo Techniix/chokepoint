@@ -15,6 +15,7 @@ use crate::types::{GpuProc, GpuSample};
 pub type Dev = *mut c_void;
 
 const NVML_SUCCESS: c_uint = 0;
+const NVML_ERROR_INSUFFICIENT_SIZE: c_uint = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -46,6 +47,21 @@ struct NvmlProcInfoV3 {
 struct NvmlProcInfoV1 {
     pid: c_uint,
     used_gpu_memory: u64,
+}
+
+/// nvmlPciInfo_t (v3): 68 bytes. NVML writes the whole struct, so this must
+/// never be passed as a shorter scratch buffer. The v2 layout is 52 bytes with
+/// the same bus id at offset 0, so it is safe to receive into this one.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvmlPciInfo {
+    bus_id_legacy: [u8; 16],
+    domain: c_uint,
+    bus: c_uint,
+    device: c_uint,
+    pci_device_id: c_uint,
+    pci_subsystem_id: c_uint,
+    bus_id: [u8; 32],
 }
 
 /// Cumulative PCIe byte counters via nvmlDeviceGetFieldValues (driver >= 555;
@@ -191,7 +207,7 @@ type FnThrottle = unsafe extern "C" fn(Dev, *mut c_ulonglong) -> c_uint;
 type FnPcieTput = unsafe extern "C" fn(Dev, c_uint, *mut c_uint) -> c_uint;
 type FnFieldValues = unsafe extern "C" fn(Dev, c_int, *mut NvmlFieldValue) -> c_uint;
 type FnNvlinkState = unsafe extern "C" fn(Dev, c_uint, *mut c_uint) -> c_uint;
-type FnPciInfo = unsafe extern "C" fn(Dev, *mut c_void) -> c_uint;
+type FnPciInfo = unsafe extern "C" fn(Dev, *mut NvmlPciInfo) -> c_uint;
 type FnProcsV3 = unsafe extern "C" fn(Dev, *mut c_uint, *mut NvmlProcInfoV3) -> c_uint;
 type FnProcsV1 = unsafe extern "C" fn(Dev, *mut c_uint, *mut NvmlProcInfoV1) -> c_uint;
 
@@ -218,6 +234,8 @@ pub struct Nvml {
     pci_info: Option<FnPciInfo>,
     procs_v3: Option<FnProcsV3>,
     procs_v1: Option<FnProcsV1>,
+    gfx_procs_v3: Option<FnProcsV3>,
+    gfx_procs_v1: Option<FnProcsV1>,
 }
 
 unsafe fn get_f<F: Copy>(lib: &Library, name: &str) -> Option<F> {
@@ -259,7 +277,10 @@ impl Nvml {
                 pci_info: get_f::<FnPciInfo>(&lib, "nvmlDeviceGetPciInfo_v3")
                     .or_else(|| get_f::<FnPciInfo>(&lib, "nvmlDeviceGetPciInfo_v2")),
                 procs_v3: get_f(&lib, "nvmlDeviceGetComputeRunningProcesses_v3"),
-                procs_v1: get_f(&lib, "nvmlDeviceGetComputeRunningProcesses_v1"),
+                // The v1 entry points carry no suffix; "_v1" is not exported.
+                procs_v1: get_f(&lib, "nvmlDeviceGetComputeRunningProcesses"),
+                gfx_procs_v3: get_f(&lib, "nvmlDeviceGetGraphicsRunningProcesses_v3"),
+                gfx_procs_v1: get_f(&lib, "nvmlDeviceGetGraphicsRunningProcesses"),
                 _lib: lib,
             }
         };
@@ -490,11 +511,11 @@ impl Nvml {
             // PCI BDF: probed once (never changes).
             if ent.bdf.is_empty() {
                 if let Some(f) = self.pci_info {
-                    let mut buf = [0u8; 64];
-                    if unsafe { f(dev, buf.as_mut_ptr() as *mut c_void) } == NVML_SUCCESS {
-                        ent.bdf = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
-                            .to_string_lossy()
-                            .into_owned();
+                    let mut info = NvmlPciInfo::default();
+                    if unsafe { f(dev, &mut info) } == NVML_SUCCESS {
+                        ent.bdf = CStr::from_bytes_until_nul(&info.bus_id_legacy)
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                     }
                 }
             }
@@ -572,56 +593,67 @@ impl Nvml {
         Some(s)
     }
 
+    /// Compute + graphics processes on one GPU. Both lists matter: CUDA jobs
+    /// only appear in the first, games and desktop apps only in the second, and
+    /// mixed CUDA/GL processes in both (deduplicated by pid).
     fn gpu_procs(&self, dev: Dev) -> Vec<GpuProc> {
-        // v3, count-first: the NULL-buffer count query is the cheap path when
-        // a GPU has no compute processes (the common case); only fetch the
-        // array when count > 0. Measured 12-11: a single 256-entry-buffer call
-        // cost 1.78 ms vs ~0.5-1 ms for the count query — and this runs on a
-        // 2 s TTL now anyway.
-        if let Some(f) = self.procs_v3 {
-            let mut count: c_uint = 0;
-            let rc = unsafe { f(dev, &mut count, std::ptr::null_mut()) };
-            if rc == NVML_SUCCESS && count == 0 {
-                return Vec::new();
-            }
-            if rc == NVML_SUCCESS && count > 0 {
-                let mut v = vec![NvmlProcInfoV3::default(); count as usize];
-                let mut c2 = count;
-                if unsafe { f(dev, &mut c2, v.as_mut_ptr()) } == NVML_SUCCESS {
-                    return v
-                        .iter()
-                        .take(c2 as usize)
-                        .map(|p| GpuProc {
-                            pid: p.pid,
-                            vram_bytes: p.used_gpu_memory,
-                        })
-                        .collect();
+        let mut out: Vec<GpuProc> = Vec::new();
+        let lists = [
+            (self.procs_v3, self.procs_v1),
+            (self.gfx_procs_v3, self.gfx_procs_v1),
+        ];
+        for (v3, v1) in lists {
+            let rows: Vec<(u32, u64)> = v3
+                .and_then(|f| unsafe { list_procs(f, dev) })
+                .map(|v| v.iter().map(|p| (p.pid, p.used_gpu_memory)).collect())
+                .or_else(|| {
+                    v1.and_then(|f| unsafe { list_procs(f, dev) })
+                        .map(|v| v.iter().map(|p| (p.pid, p.used_gpu_memory)).collect())
+                })
+                .unwrap_or_default();
+            for (pid, vram) in rows {
+                // NVML_VALUE_NOT_AVAILABLE is all-ones; never sum it.
+                let vram_bytes = if vram == u64::MAX { 0 } else { vram };
+                match out.iter_mut().find(|p| p.pid == pid) {
+                    Some(p) => p.vram_bytes = p.vram_bytes.max(vram_bytes),
+                    None => out.push(GpuProc { pid, vram_bytes }),
                 }
             }
         }
-        if let Some(f) = self.procs_v1 {
-            let mut count: c_uint = 0;
-            let rc = unsafe { f(dev, &mut count, std::ptr::null_mut()) };
-            if rc == NVML_SUCCESS && count == 0 {
-                return Vec::new();
-            }
-            if count > 0 {
-                let mut v = vec![NvmlProcInfoV1::default(); count as usize];
-                let mut c2 = count;
-                if unsafe { f(dev, &mut c2, v.as_mut_ptr()) } == NVML_SUCCESS {
-                    return v
-                        .iter()
-                        .take(c2 as usize)
-                        .map(|p| GpuProc {
-                            pid: p.pid,
-                            vram_bytes: p.used_gpu_memory,
-                        })
-                        .collect();
-                }
-            }
-        }
-        Vec::new()
+        out
     }
+}
+
+/// NVML's two-call list protocol. The size query (count 0, NULL buffer) returns
+/// SUCCESS only when the list is EMPTY; INSUFFICIENT_SIZE is the normal answer
+/// when there is something to list, with the needed count filled in. The buffer
+/// is oversized because processes can start between the two calls.
+///
+/// None = the query is not supported, so the caller may try an older symbol.
+unsafe fn list_procs<T: Clone + Default>(
+    f: unsafe extern "C" fn(Dev, *mut c_uint, *mut T) -> c_uint,
+    dev: Dev,
+) -> Option<Vec<T>> {
+    let mut count: c_uint = 0;
+    match unsafe { f(dev, &mut count, std::ptr::null_mut()) } {
+        NVML_SUCCESS if count == 0 => return Some(Vec::new()),
+        NVML_SUCCESS | NVML_ERROR_INSUFFICIENT_SIZE => {}
+        _ => return None,
+    }
+    for _ in 0..3 {
+        let cap = count.saturating_mul(2).saturating_add(8);
+        let mut v = vec![T::default(); cap as usize];
+        let mut n = cap;
+        match unsafe { f(dev, &mut n, v.as_mut_ptr()) } {
+            NVML_SUCCESS => {
+                v.truncate(n.min(cap) as usize);
+                return Some(v);
+            }
+            NVML_ERROR_INSUFFICIENT_SIZE => count = n.max(cap),
+            _ => return None,
+        }
+    }
+    None
 }
 
 impl Drop for Nvml {
@@ -703,5 +735,46 @@ mod tests {
             32,
             "nvmlValue_t must sit after fieldId/scopeId/timestamp/latency/valueType/nvmlReturn"
         );
+    }
+
+    #[test]
+    fn pci_info_struct_layout() {
+        // A 64-byte buffer used to be passed here: 4 bytes short.
+        assert_eq!(std::mem::size_of::<NvmlPciInfo>(), 68);
+        assert_eq!(std::mem::offset_of!(NvmlPciInfo, bus_id), 36);
+        assert_eq!(std::mem::size_of::<NvmlProcInfoV3>(), 24);
+        assert_eq!(std::mem::size_of::<NvmlProcInfoV1>(), 16);
+    }
+
+    /// Behaves like the real driver with three processes running.
+    unsafe extern "C" fn mock_three(_: Dev, n: *mut c_uint, p: *mut NvmlProcInfoV3) -> c_uint {
+        let cap = unsafe { *n };
+        unsafe { *n = 3 };
+        if cap < 3 || p.is_null() {
+            return NVML_ERROR_INSUFFICIENT_SIZE;
+        }
+        for i in 0..3usize {
+            unsafe {
+                (*p.add(i)).pid = 100 + i as u32;
+                (*p.add(i)).used_gpu_memory = 1 << 30;
+            }
+        }
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_none(_: Dev, n: *mut c_uint, _: *mut NvmlProcInfoV3) -> c_uint {
+        unsafe { *n = 0 };
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn mock_unsupported(_: Dev, _: *mut c_uint, _: *mut NvmlProcInfoV3) -> c_uint {
+        3
+    }
+
+    #[test]
+    fn process_list_protocol() {
+        let dev = std::ptr::null_mut();
+        let v = unsafe { list_procs(mock_three, dev) }.unwrap();
+        assert_eq!(v.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![100, 101, 102]);
+        assert_eq!(unsafe { list_procs(mock_none, dev) }.unwrap().len(), 0);
+        assert!(unsafe { list_procs(mock_unsupported, dev) }.is_none());
     }
 }

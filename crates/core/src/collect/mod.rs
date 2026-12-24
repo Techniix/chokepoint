@@ -40,7 +40,8 @@ struct Prev {
     aer: HashMap<String, pci::AerPrev>,
     lane_static: HashMap<String, pci::LaneStatic>,
     lane_scan_ms: u128,
-    churn: HashMap<String, u64>,
+    vm: Option<memory::VmCounters>,
+    sampled_at: Option<Instant>,
 }
 
 pub struct Collector {
@@ -140,6 +141,11 @@ impl Collector {
         h
     }
 
+    pub fn set_interval(&mut self, ms: u64) {
+        self.cfg.interval_ms = ms;
+        self.cfg.clamp_interval();
+    }
+
     pub fn degraded(&self) -> &[String] {
         &self.degraded
     }
@@ -147,6 +153,15 @@ impl Collector {
     pub fn sample_once(&mut self) -> Snapshot {
         let t0 = now_ms();
         let interval = self.cfg.interval_ms;
+        // Rates divide by the time that really passed, not the nominal interval:
+        // a slow tick or an interval change would otherwise skew every rate.
+        let now = Instant::now();
+        let dt = self
+            .prev
+            .sampled_at
+            .replace(now)
+            .map(|p| (now.duration_since(p).as_millis() as u64).max(1))
+            .unwrap_or(interval);
         let hw = match &self.hwmon_cache {
             Some((ts, h)) if t0.saturating_sub(*ts) < HWMON_CACHE_MS => h.clone(),
             _ => {
@@ -197,13 +212,13 @@ impl Collector {
             .map(|g| (g.pci_bdf.to_lowercase(), g.name.clone()))
             .collect();
 
-        let (disks, new_disk) = storage::sample(&mut self.prev.disk, interval, &hw);
+        let (disks, new_disk) = storage::sample(&mut self.prev.disk, dt, &hw);
         self.prev.disk = new_disk;
-        let (memory, churn) = memory::sample_mem(interval, Some(&self.prev.churn));
-        self.prev.churn = churn;
-        let (cpu_s, new_cpu) = cpu::sample(&self.prev.cpu, interval, hw.cpu_pkg, t0);
+        let (memory, churn) = memory::sample_mem(dt, self.prev.vm.as_ref());
+        self.prev.vm = Some(churn);
+        let (cpu_s, new_cpu) = cpu::sample(&self.prev.cpu, dt, hw.cpu_pkg, t0);
         self.prev.cpu = Some(new_cpu);
-        let (nets, new_net) = net::sample(&mut self.prev.net, &mut self.prev.net_static, interval, t0);
+        let (nets, new_net) = net::sample(&mut self.prev.net, &mut self.prev.net_static, dt, t0);
         self.prev.net = new_net;
         let (lanes, new_aer) =
             pci::sample(&mut self.prev.aer, &mut self.prev.lane_static, &mut self.prev.lane_scan_ms, &gpu_names, t0);
@@ -289,6 +304,8 @@ pub struct SharedState {
     pub ring: Ring<Snapshot>,
     pub latest: Mutex<Option<Snapshot>>,
     pub logger: Mutex<Option<Logger>>,
+    /// Why logging stopped by itself (disk full, ...). Cleared on restart.
+    pub log_error: Mutex<Option<String>>,
     pub stop: AtomicBool,
     pub cfg: Mutex<Config>,
     /// Called from the collector thread after every snapshot push. The GUI sets
@@ -304,6 +321,7 @@ impl SharedState {
             ring: Ring::new(RING_CAP),
             latest: Mutex::new(None),
             logger: Mutex::new(None),
+            log_error: Mutex::new(None),
             stop: AtomicBool::new(false),
             cfg: Mutex::new(cfg.clone()),
             on_data: Mutex::new(None),
@@ -330,7 +348,26 @@ impl SharedState {
             .lock()
             .map_err(|_| std::io::Error::other("logger lock poisoned"))?;
         *l = Some(Logger::open(jsonl, csv, max_mb)?);
+        if let Ok(mut e) = self.log_error.lock() {
+            *e = None;
+        }
         Ok(())
+    }
+
+    pub fn interval_ms(&self) -> u64 {
+        self.cfg.lock().map(|c| c.interval_ms).unwrap_or(crate::config::DEFAULT_INTERVAL_MS)
+    }
+
+    /// Sleep that ends early on `stop`, so quitting is instant even at 2 s.
+    fn wait(&self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while !self.stop.load(Ordering::Relaxed) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
     }
 
     pub fn stop_logging(&self) {
@@ -350,11 +387,17 @@ pub fn spawn(shared: Arc<SharedState>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let cfg = shared.cfg.lock().map(|c| c.clone()).unwrap_or_default();
         let mut col = Collector::new(&cfg);
+        // Baseline sample, never published: everything that is a delta would
+        // read zero in it.
+        let _ = col.sample_once();
+        shared.wait(cfg.interval_ms.min(250));
         let start = Instant::now();
         loop {
             if shared.stop.load(Ordering::Relaxed) {
                 break;
             }
+            let interval_ms = shared.interval_ms();
+            col.set_interval(interval_ms);
             let t = Instant::now();
             let snap = col.sample_once();
             shared.ring.push(snap.clone());
@@ -362,8 +405,11 @@ pub fn spawn(shared: Arc<SharedState>) -> JoinHandle<()> {
                 *l = Some(snap.clone());
             }
             if let Ok(mut lg) = shared.logger.lock() {
-                if let Some(l) = lg.as_mut() {
-                    let _ = l.write(&snap);
+                if let Some(Err(e)) = lg.as_mut().map(|l| l.write(&snap)) {
+                    *lg = None;
+                    if let Ok(mut le) = shared.log_error.lock() {
+                        *le = Some(format!("logging stopped: {e}"));
+                    }
                 }
             }
             // Event-driven UI repaint hook (GUI sets this to request_repaint).
@@ -377,11 +423,7 @@ pub fn spawn(shared: Arc<SharedState>) -> JoinHandle<()> {
                     break;
                 }
             }
-            let elapsed = t.elapsed();
-            let target = Duration::from_millis(cfg.interval_ms);
-            if elapsed < target {
-                std::thread::sleep(target - elapsed);
-            }
+            shared.wait(interval_ms.saturating_sub(t.elapsed().as_millis() as u64));
         }
     })
 }

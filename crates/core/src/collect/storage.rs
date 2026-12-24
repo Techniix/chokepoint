@@ -23,6 +23,10 @@ pub fn is_tracked_disk(name: &str) -> bool {
     if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
         return false;
     }
+    if name.starts_with("mmcblk") {
+        // mmcblk0 whole; mmcblk0p1 partition; mmcblk0boot0 hardware boot area
+        return name[6..].bytes().all(|b| b.is_ascii_digit());
+    }
     if name.starts_with("nvme") {
         // nvme0n1 whole; nvme0n1p1 partition
         return !has_p_digit_suffix(name);
@@ -144,16 +148,45 @@ pub fn mount_map() -> HashMap<String, String> {
             if f.len() < 2 {
                 continue;
             }
-            let src = f[0];
-            let mp = f[1];
-            if let Some(rest) = src.strip_prefix("/dev/mapper/") {
-                m.insert(rest.to_string(), mp.to_string());
-            } else if let Some(rest) = src.strip_prefix("/dev/") {
-                m.insert(rest.to_string(), mp.to_string());
+            let Some(dev) = f[0]
+                .strip_prefix("/dev/mapper/")
+                .or_else(|| f[0].strip_prefix("/dev/"))
+            else {
+                continue;
+            };
+            // Bind mounts and btrfs subvolumes list one device many times; the
+            // shortest path is the one worth showing ("/" over "/var/lib/...").
+            let e = m.entry(dev.to_string()).or_insert_with(|| f[1].to_string());
+            if f[1].len() < e.len() {
+                *e = f[1].to_string();
             }
         }
     }
     m
+}
+
+/// Partition of `disk`? "sda1" of "sda", "nvme0n1p2" of "nvme0n1".
+fn is_partition_of(part: &str, disk: &str) -> bool {
+    let Some(rest) = part.strip_prefix(disk) else { return false };
+    let digits = if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        match rest.strip_prefix('p') {
+            Some(r) => r,
+            None => return false,
+        }
+    } else {
+        rest
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Disks are normally mounted through a partition, never as the bare device.
+fn partition_mount(disk: &str, mounts: &HashMap<String, String>) -> Option<String> {
+    mounts
+        .iter()
+        .filter(|(dev, _)| is_partition_of(dev, disk))
+        .map(|(_, mp)| mp)
+        .min_by_key(|mp| (mp.len(), (*mp).clone()))
+        .cloned()
 }
 
 fn dm_name(dev: &str) -> Option<String> {
@@ -205,7 +238,9 @@ pub fn sample(
     let mut out = Vec::new();
 
     for (dev, c) in &cur {
-        let p = prev.get(dev).copied().unwrap_or_default();
+        // No baseline yet: compare against itself (all zero) instead of against
+        // 0, which reported the whole uptime's I/O as one tick's rate.
+        let p = prev.get(dev).copied().unwrap_or(*c);
         let d_reads = c.reads.saturating_sub(p.reads);
         let d_writes = c.writes.saturating_sub(p.writes);
         let d_rsect = c.rsect.saturating_sub(p.rsect);
@@ -235,6 +270,7 @@ pub fn sample(
             .get(&display)
             .cloned()
             .or_else(|| mounts.get(dev).cloned())
+            .or_else(|| partition_mount(dev, &mounts))
             .unwrap_or_default();
 
         out.push(DiskSample {
@@ -293,6 +329,24 @@ mod tests {
         assert!(is_tracked_disk("dm-0"));
         assert!(is_tracked_disk("md0"));
         assert!(!is_tracked_disk("loop0"));
+        assert!(is_tracked_disk("mmcblk0"));
+        assert!(!is_tracked_disk("mmcblk0p1"));
+        assert!(!is_tracked_disk("mmcblk0boot0"));
+    }
+
+    #[test]
+    fn mounts_found_through_partitions() {
+        assert!(is_partition_of("sda1", "sda"));
+        assert!(!is_partition_of("sdaa1", "sda"));
+        assert!(is_partition_of("nvme0n1p2", "nvme0n1"));
+        assert!(!is_partition_of("nvme0n12", "nvme0n1"));
+        let m: HashMap<String, String> = [("nvme0n1p1", "/boot/efi"), ("nvme0n1p2", "/"), ("sda1", "/data")]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        assert_eq!(partition_mount("nvme0n1", &m).as_deref(), Some("/"));
+        assert_eq!(partition_mount("sda", &m).as_deref(), Some("/data"));
+        assert_eq!(partition_mount("sdb", &m), None);
     }
 
     #[test]

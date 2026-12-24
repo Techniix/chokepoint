@@ -63,6 +63,15 @@ fn read_io(pid: u32) -> Option<(u64, u64)> {
     Some((r?, w?))
 }
 
+/// MB/s between two real io reads. 0 when there is no baseline yet, or when the
+/// counters were carried forward this tick (equal timestamps).
+pub fn io_rate_mbs(prev_bytes: u64, bytes: u64, prev_ts_ms: u128, ts_ms: u128) -> f64 {
+    if prev_ts_ms == 0 || ts_ms <= prev_ts_ms {
+        return 0.0;
+    }
+    bytes.saturating_sub(prev_bytes) as f64 / ((ts_ms - prev_ts_ms) as f64 / 1000.0) / 1e6
+}
+
 pub fn sample(
     prev: &mut HashMap<u32, ProcPrev>,
     now_ms: u128,
@@ -74,7 +83,9 @@ pub fn sample(
         for pr in &g.procs {
             let e = vram.entry(pr.pid).or_insert((0, Vec::new()));
             e.0 += pr.vram_bytes;
-            e.1.push(g.index);
+            if !e.1.contains(&g.index) {
+                e.1.push(g.index);
+            }
         }
     }
     let hz = 100.0; // USER_HZ is always 100 on Linux
@@ -171,17 +182,14 @@ pub fn sample(
                 io_active,
             },
         );
-        let io_dt_s = if io_ts > 0 {
-            (now_ms.saturating_sub(io_ts)) as f64 / 1000.0
-        } else {
-            0.0
-        };
+        // The window runs from the PREVIOUS real io read to this one. Using this
+        // tick's own timestamp made it zero-length, so every rate printed 0.
         let (r_mbs, w_mbs) = match pv {
-            Some(p) if io_dt_s > 0.0 && p.io_ts_ms > 0 => (
-                (rb.saturating_sub(p.read_bytes)) as f64 / io_dt_s / 1e6,
-                (wb.saturating_sub(p.write_bytes)) as f64 / io_dt_s / 1e6,
+            Some(p) => (
+                io_rate_mbs(p.read_bytes, rb, p.io_ts_ms, io_ts),
+                io_rate_mbs(p.write_bytes, wb, p.io_ts_ms, io_ts),
             ),
-            _ => (0.0, 0.0),
+            None => (0.0, 0.0),
         };
         let (v, idxs) = vram.get(&row.pid).cloned().unwrap_or((0, Vec::new()));
         out.push(ProcSample {
@@ -231,5 +239,15 @@ mod tests {
         assert_eq!(comm, "worker thread");
         assert_eq!(ticks, 55 + 33); // utime f[11] + stime f[12]
         assert_eq!(rss, 789); // rss pages f[21]
+    }
+
+    #[test]
+    fn io_rate_window() {
+        // 50 MB over 500 ms = 100 MB/s
+        assert!((io_rate_mbs(0, 50_000_000, 1_000, 1_500) - 100.0).abs() < 1e-9);
+        // averaged over the whole gap when a process skipped some ticks
+        assert!((io_rate_mbs(0, 50_000_000, 1_000, 6_000) - 10.0).abs() < 1e-9);
+        assert_eq!(io_rate_mbs(0, 50_000_000, 0, 1_500), 0.0); // no baseline
+        assert_eq!(io_rate_mbs(5, 5, 1_000, 1_000), 0.0); // carried forward
     }
 }

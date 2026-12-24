@@ -6,74 +6,85 @@ use std::path::{Path, PathBuf};
 
 use crate::types::Snapshot;
 
-pub struct Logger {
-    jsonl: Option<BufWriter<File>>,
-    csv: Option<BufWriter<File>>,
-    jsonl_path: Option<PathBuf>,
-    max_bytes: u64,
+/// One append-only file with a size cap. On exceed: <file> -> <file>.1
+/// (replacing the previous roll), then start fresh.
+struct RollingFile {
+    w: BufWriter<File>,
+    path: PathBuf,
     written: u64,
-    csv_header: bool,
+    max_bytes: u64,
+    /// First line of every new file (CSV column names).
+    header: Option<String>,
 }
 
-fn ensure_parent(p: &str) {
-    if let Some(parent) = Path::new(p).parent() {
+fn ensure_parent(p: &Path) {
+    if let Some(parent) = p.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).ok();
         }
     }
 }
 
+impl RollingFile {
+    fn open(path: &str, max_bytes: u64, header: Option<String>) -> std::io::Result<Self> {
+        let path = PathBuf::from(path);
+        ensure_parent(&path);
+        let f = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Count what is already there: appending to a big file must still roll.
+        let written = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut r = RollingFile { w: BufWriter::new(f), path, written, max_bytes, header };
+        r.write_header()?;
+        Ok(r)
+    }
+
+    fn write_header(&mut self) -> std::io::Result<()> {
+        if self.written == 0 {
+            if let Some(h) = &self.header {
+                writeln!(self.w, "{h}")?;
+                self.written = h.len() as u64 + 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.w, "{line}")?;
+        // Flush whole lines: Ctrl-C or a crash must not leave half a JSON object.
+        self.w.flush()?;
+        self.written += line.len() as u64 + 1;
+        if self.max_bytes > 0 && self.written > self.max_bytes {
+            std::fs::rename(&self.path, roll_path(&self.path))?;
+            self.w = BufWriter::new(OpenOptions::new().create(true).append(true).open(&self.path)?);
+            self.written = 0;
+            self.write_header()?;
+        }
+        Ok(())
+    }
+}
+
+pub struct Logger {
+    jsonl: Option<RollingFile>,
+    csv: Option<RollingFile>,
+}
+
 impl Logger {
+    /// `max_mb` caps each file separately; 0 = unlimited.
     pub fn open(jsonl: Option<&str>, csv: Option<&str>, max_mb: u64) -> std::io::Result<Logger> {
-        let mut l = Logger {
-            jsonl: None,
-            csv: None,
-            jsonl_path: None,
-            max_bytes: max_mb.saturating_mul(1024 * 1024),
-            written: 0,
-            csv_header: false,
-        };
-        if let Some(p) = jsonl {
-            ensure_parent(p);
-            l.jsonl = Some(BufWriter::new(
-                OpenOptions::new().create(true).append(true).open(p)?,
-            ));
-            l.jsonl_path = Some(PathBuf::from(p));
-        }
-        if let Some(p) = csv {
-            ensure_parent(p);
-            let exists = Path::new(p).exists();
-            l.csv = Some(BufWriter::new(
-                OpenOptions::new().create(true).append(true).open(p)?,
-            ));
-            l.csv_header = exists; // header only when we create the file
-        }
-        Ok(l)
+        let max = max_mb.saturating_mul(1024 * 1024);
+        Ok(Logger {
+            jsonl: jsonl.map(|p| RollingFile::open(p, max, None)).transpose()?,
+            csv: csv.map(|p| RollingFile::open(p, max, Some(csv_header()))).transpose()?,
+        })
     }
 
     pub fn write(&mut self, snap: &Snapshot) -> std::io::Result<()> {
-        if let (Some(w), Some(p)) = (self.jsonl.as_mut(), self.jsonl_path.clone()) {
+        if let Some(f) = self.jsonl.as_mut() {
             let line = serde_json::to_string(snap)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            writeln!(w, "{line}")?;
-            self.written += line.len() as u64 + 1;
-            if self.max_bytes > 0 && self.written > self.max_bytes {
-                // roll: <name>.jsonl -> <name>.1 (replacing), then reopen fresh
-                drop(self.jsonl.take());
-                let rolled = roll_path(&p);
-                std::fs::rename(&p, &rolled).ok();
-                self.jsonl = Some(BufWriter::new(
-                    OpenOptions::new().create(true).append(true).open(&p)?,
-                ));
-                self.written = 0;
-            }
+            f.line(&line)?;
         }
-        if let Some(w) = self.csv.as_mut() {
-            if !self.csv_header {
-                writeln!(w, "{}", csv_header())?;
-                self.csv_header = true;
-            }
-            writeln!(w, "{}", csv_row(snap))?;
+        if let Some(f) = self.csv.as_mut() {
+            f.line(&csv_row(snap))?;
         }
         Ok(())
     }
@@ -81,7 +92,7 @@ impl Logger {
 
 fn roll_path(p: &Path) -> PathBuf {
     let mut rolled = p.as_os_str().to_os_string();
-    rolled.push("1");
+    rolled.push(".1");
     PathBuf::from(rolled)
 }
 
@@ -124,7 +135,7 @@ fn csv_row(s: &Snapshot) -> String {
 }
 
 /// One-shot hardware snapshot: <base>.md (human) + <base>.json (machine).
-pub fn write_snapshot_md(snap: &Snapshot, base: &str) -> std::io::Result<()> {
+pub fn write_snapshot_md(snap: &Snapshot, base: &str, unit: crate::units::TempUnit) -> std::io::Result<()> {
     let (y, m, d) = epoch_ymd(snap.ts_ms);
     let (hh, mm, ss) = epoch_hms(snap.ts_ms);
     let mut md = String::new();
@@ -151,7 +162,7 @@ pub fn write_snapshot_md(snap: &Snapshot, base: &str) -> std::io::Result<()> {
             g.mem_util_pct,
             g.vram_used as f64 / 1e9,
             g.vram_total as f64 / 1e9,
-            crate::units::fmt_temp(g.temp_c, crate::units::TempUnit::Fahrenheit),
+            crate::units::fmt_temp(g.temp_c, unit),
             g.power_w,
             g.power_limit_w,
             if g.throttle.is_empty() { "-" } else { &g.throttle },
@@ -174,7 +185,7 @@ pub fn write_snapshot_md(snap: &Snapshot, base: &str) -> std::io::Result<()> {
             dsk.queue_depth,
             dsk.util_pct,
             if dsk.link.is_empty() { "-" } else { &dsk.link },
-            crate::units::fmt_temp(dsk.temp_c, crate::units::TempUnit::Fahrenheit)
+            crate::units::fmt_temp(dsk.temp_c, unit)
         ));
     }
 
@@ -213,7 +224,7 @@ pub fn write_snapshot_md(snap: &Snapshot, base: &str) -> std::io::Result<()> {
         snap.cpu.load_5,
         snap.cpu.load_15,
         snap.cpu.avg_mhz,
-        crate::units::fmt_temp(snap.cpu.pkg_temp_c, crate::units::TempUnit::Fahrenheit),
+        crate::units::fmt_temp(snap.cpu.pkg_temp_c, unit),
         snap.cpu.ctxt_ps,
         snap.cpu.psi_some_avg10,
         snap.cpu.psi_full_avg10,
@@ -269,5 +280,25 @@ mod tests {
         assert_eq!(epoch_ymd(ts2), (2026, 1, 2));
         assert_eq!(epoch_hms(ts2), (0, 0, 0));
         assert_eq!(epoch_hms(ts2 + 3_723_000), (1, 2, 3));
+    }
+
+    #[test]
+    fn both_logs_roll_and_keep_the_header() {
+        let dir = std::env::temp_dir().join(format!("cp_roll_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.csv");
+        let mut f = RollingFile::open(p.to_str().unwrap(), 20, Some("h1,h2".into())).unwrap();
+        for _ in 0..3 {
+            f.line("0123456789").unwrap(); // rolls after the 2nd line
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "h1,h2\n0123456789\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.csv.1")).unwrap(),
+            "h1,h2\n0123456789\n0123456789\n"
+        );
+        // reopening counts the existing bytes and does not repeat the header
+        let f = RollingFile::open(p.to_str().unwrap(), 20, Some("h1,h2".into())).unwrap();
+        assert_eq!(f.written, 17);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

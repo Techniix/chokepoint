@@ -197,6 +197,7 @@ struct App {
 impl App {
     fn new(cfg: Config, ctx: egui::Context) -> Self {
         let shared = SharedState::new(&cfg);
+        let celsius = cfg.temp_unit == TempUnit::Celsius;
         // Event-driven repaints: the collector thread calls this exactly when
         // a new snapshot lands. No continuous repaint loop.
         let ctx2 = ctx.clone();
@@ -205,7 +206,7 @@ impl App {
         Self {
             shared,
             handle,
-            celsius: false,
+            celsius,
             tab: Tab::Overview,
             hist: Hist::default(),
             log_path: default_log_path(),
@@ -571,7 +572,7 @@ fn mem_block(ui: &mut egui::Ui, s: &Snapshot) {
             ),
             (
                 "pgpgin/out",
-                format!("{} / {}", fmt_mbs(m.pgpgin_kbs / 1024.0), fmt_mbs(m.pgpgout_kbs / 1024.0)),
+                format!("{} / {}", fmt_mbs(m.pgpgin_kbs * 1024.0 / 1e6), fmt_mbs(m.pgpgout_kbs * 1024.0 / 1e6)),
             ),
             ("PSI mem some/full", format!("{:.1}% / {:.1}%", m.psi_some_avg10, m.psi_full_avg10)),
             ("NUMA nodes", m.numa_nodes.to_string()),
@@ -789,7 +790,7 @@ fn log_tab(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(4.0);
         ui.label(cell(
             format!(
-                "one snapshot per line · rolling cap {} MB (rolls to <name>1) · CLI: chokepoint --headless --log FILE",
+                "one snapshot per line · rolling cap {} MB (rolls to <name>.1) · CLI: chokepoint --headless --log FILE",
                 if max_mb == 0 { "off".to_string() } else { max_mb.to_string() }
             ),
             theme::TEXT_MUTED,

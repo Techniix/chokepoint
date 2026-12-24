@@ -95,11 +95,26 @@ pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
             }
         }
         let t = &g.throttle;
-        if t.contains("thermal") || t.contains("power-cap") || t.contains("hw-slowdown") || t.contains("power-brake")
-        {
+        // sw-power-cap is how a healthy GPU behaves under full load (it boosts
+        // until it meets its power limit), so it is reported as a limit, not as
+        // a throttle fault. Below 50% load it is not what is holding work back.
+        if t.contains("power-cap") && g.sm_util_pct >= 50 {
+            hits.push(BottleneckHit {
+                score: 0.65,
+                text: format!("GPU{} at power limit ({:.0}/{:.0} W)", g.index, g.power_w, g.power_limit_w),
+            });
+        }
+        if crate::theme::is_real_throttle(t) {
             hits.push(BottleneckHit {
                 score: 0.9,
                 text: format!("GPU{} throttled ({t})", g.index),
+            });
+        }
+        if g.sm_util_pct >= 95 && g.mem_util_pct < 85 {
+            // A GPU at 99% used to read "Idle" unless its memory was busy too.
+            hits.push(BottleneckHit {
+                score: 0.6,
+                text: format!("GPU{} compute bound (SM {}%)", g.index, g.sm_util_pct),
             });
         }
         if g.sm_util_pct >= 92 && g.mem_util_pct >= 85 {
@@ -152,10 +167,19 @@ pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
         });
     }
     let c = &snap.cpu;
-    if c.psi_full_avg10 >= 10.0 {
+    // System-wide PSI "full" is undefined for CPU and the kernel always reports 0
+    // (Documentation/accounting/psi.rst), so it cannot be used here. Judge by
+    // utilization, with PSI "some" (tasks waiting for a core) as corroboration.
+    let util = c.total_pct();
+    if util >= 95.0 || (util >= 80.0 && c.psi_some_avg10 >= 25.0) {
         hits.push(BottleneckHit {
             score: 0.85,
-            text: format!("CPU saturated (PSI full {:.1}%)", c.psi_full_avg10),
+            text: format!(
+                "CPU saturated ({:.0}% of {} threads, PSI some {:.0}%)",
+                util,
+                c.per_core_pct.len(),
+                c.psi_some_avg10
+            ),
         });
     }
     if c.io_psi_full_avg10 >= 10.0 {
@@ -183,7 +207,7 @@ pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
     // --- NIC link saturation (per direction, full-duplex rule applies) ---
     for n in &snap.nets {
         if n.speed_mbps > 0 && n.up {
-            let ceiling_mbs = n.speed_mbps as f64 * 125.0; // Mbps -> MB/s
+            let ceiling_mbs = n.speed_mbps as f64 / 8.0; // Mbit/s -> MB/s
             let pct = n.rx_mbs.max(n.tx_mbs) / ceiling_mbs * 100.0;
             if pct >= 90.0 {
                 hits.push(BottleneckHit {
@@ -350,7 +374,7 @@ mod tests {
         assert!(dropped);
         assert_eq!((rx, tx), (0.0, 0.0));
         // Just under the clamp passes through untouched.
-        let (rx, tx, dropped) = clamp_pcie_rates(18_000.0, 5.0, ceil);
+        let (rx, _, dropped) = clamp_pcie_rates(18_000.0, 5.0, ceil);
         assert!(!dropped);
         assert_eq!(rx, 18_000.0);
         // Unknown ceiling (0) never drops — nothing to clamp against.
@@ -371,5 +395,56 @@ mod tests {
         let (hits, banner) = evaluate(&s);
         assert!(hits.is_empty(), "wrapped sample must not reach the banner");
         assert_eq!(banner, "Idle / Unconstrained");
+    }
+
+    fn nic(speed_mbps: u32, rx_mbs: f64) -> Snapshot {
+        let mut s = empty_snap();
+        s.nets.push(NetSample { iface: "eth0".into(), up: true, speed_mbps, rx_mbs, ..Default::default() });
+        s
+    }
+
+    #[test]
+    fn nic_line_rate_flags() {
+        // 1 Gbit/s = 125 MB/s. The ceiling used to be 1000x too high.
+        assert!(evaluate(&nic(1000, 118.0)).1.contains("eth0 link saturated"));
+        assert!(evaluate(&nic(10_000, 1200.0)).1.contains("eth0 link saturated"));
+        assert!(evaluate(&nic(1000, 60.0)).0.is_empty());
+        assert!(evaluate(&nic(0, 500.0)).0.is_empty()); // speed unknown (Wi-Fi)
+    }
+
+    #[test]
+    fn cpu_saturation_without_psi_full() {
+        let mut s = empty_snap();
+        s.cpu.per_core_pct = vec![100.0; 8];
+        s.cpu.psi_some_avg10 = 88.0;
+        assert!(evaluate(&s).1.contains("CPU saturated"));
+        // busy but nobody is waiting
+        s.cpu.per_core_pct = vec![85.0; 8];
+        s.cpu.psi_some_avg10 = 2.0;
+        assert!(evaluate(&s).0.is_empty());
+        // one pegged core out of eight is not a saturated CPU
+        s.cpu.per_core_pct = vec![0.0; 8];
+        s.cpu.per_core_pct[0] = 100.0;
+        assert!(evaluate(&s).0.is_empty());
+    }
+
+    #[test]
+    fn power_limit_is_not_a_throttle_fault() {
+        let gpu = |throttle: &str, util| {
+            let mut s = empty_snap();
+            s.gpus.push(GpuSample {
+                throttle: throttle.into(),
+                sm_util_pct: util,
+                power_w: 249.0,
+                power_limit_w: 250.0,
+                ..Default::default()
+            });
+            evaluate(&s).1
+        };
+        let b = gpu("sw-power-cap", 90);
+        assert!(b.contains("at power limit (249/250 W)") && !b.contains("throttled"), "{b}");
+        assert_eq!(gpu("sw-power-cap", 5), "Idle / Unconstrained");
+        assert!(gpu("sw-power-cap,hw-thermal", 90).contains("GPU0 throttled"));
+        assert!(gpu("", 99).contains("GPU0 compute bound"));
     }
 }

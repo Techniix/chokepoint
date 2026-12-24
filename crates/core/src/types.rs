@@ -111,9 +111,20 @@ pub struct CpuSample {
     pub load_15: f64,
     pub ctxt_ps: f64,
     pub psi_some_avg10: f64,
+    /// Always 0 system-wide (undefined for CPU); kept for log compatibility.
     pub psi_full_avg10: f64,
     pub io_psi_some_avg10: f64,
     pub io_psi_full_avg10: f64,
+}
+
+impl CpuSample {
+    /// Whole-CPU utilization, 0-100.
+    pub fn total_pct(&self) -> f64 {
+        if self.per_core_pct.is_empty() {
+            return 0.0;
+        }
+        self.per_core_pct.iter().map(|p| *p as f64).sum::<f64>() / self.per_core_pct.len() as f64
+    }
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
