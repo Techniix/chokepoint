@@ -21,6 +21,46 @@ pub struct Snapshot {
     pub degraded: Vec<String>,
 }
 
+impl Snapshot {
+    /// (read, write) MB/s over physical disks. LVM/LUKS/RAID devices repeat the
+    /// traffic of the disks below them and would count it twice.
+    pub fn disk_totals(&self) -> (f64, f64) {
+        self.disks
+            .iter()
+            .filter(|d| !d.stacked)
+            .fold((0.0, 0.0), |a, d| (a.0 + d.read_mbs, a.1 + d.write_mbs))
+    }
+
+    /// (rx, tx) MB/s over physical NICs. Bridges, veths and VPNs carry the same
+    /// packets again.
+    pub fn net_totals(&self) -> (f64, f64) {
+        self.nets
+            .iter()
+            .filter(|n| n.kind == "phys")
+            .fold((0.0, 0.0), |a, n| (a.0 + n.rx_mbs, a.1 + n.tx_mbs))
+    }
+
+    /// Copy for the history ring without the bulky per-process and lane tables,
+    /// which nothing plots. Keeps an hour of history small.
+    pub fn slim(&self) -> Snapshot {
+        Snapshot {
+            ts_ms: self.ts_ms,
+            interval_ms: self.interval_ms,
+            gpus: self
+                .gpus
+                .iter()
+                .map(|g| GpuSample { procs: Vec::new(), ..g.clone() })
+                .collect(),
+            disks: self.disks.clone(),
+            memory: self.memory.clone(),
+            cpu: self.cpu.clone(),
+            nets: self.nets.clone(),
+            bottlenecks: self.bottlenecks.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct HostInfo {
     pub hostname: String,
@@ -34,6 +74,8 @@ pub struct HostInfo {
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct GpuSample {
     pub index: u32,
+    /// "NVIDIA" | "AMD"
+    pub vendor: String,
     pub name: String,
     pub pci_bdf: String,
     pub sm_util_pct: u32,
@@ -81,6 +123,8 @@ pub struct DiskSample {
     pub link_max: String,
     pub temp_c: i32,
     pub rotational: bool,
+    /// dm/md device sitting on other tracked disks: skip it in totals.
+    pub stacked: bool,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -170,10 +214,21 @@ pub struct ProcSample {
     pub write_mbs: f64,
     pub gpu_vram_bytes: u64,
     pub gpu_indices: String,
+    /// CPU % of the busiest single thread, measured only for the process that
+    /// uses the most CPU. 0 = not measured.
+    pub top_thread_pct: f32,
 }
 
 #[derive(Serialize, Clone, Debug)]
 pub struct BottleneckHit {
     pub score: f64,
+    /// Stable machine-readable class: "cpu", "gpu-compute", "nic-link", ...
+    pub kind: &'static str,
+    /// What it applies to: "GPU0", "nvme0n1", "eth0", "" for host-wide limits.
+    pub resource: String,
     pub text: String,
+    /// What the limit means and what usually helps.
+    pub advice: &'static str,
+    /// Heaviest process on that resource, "" when unknown.
+    pub culprit: String,
 }

@@ -50,6 +50,38 @@ pub fn state_color(score: f64, saturated: bool) -> Rgb {
     }
 }
 
+/// Utilization meter color: accent, amber from 80%, crimson from 95%.
+pub fn util_color(pct: f64) -> Rgb {
+    if pct >= 95.0 {
+        CRITICAL
+    } else if pct >= 80.0 {
+        WARN
+    } else {
+        ACCENT_PRIMARY
+    }
+}
+
+/// Color of one diagnosis. An active limiter is at least amber: muted text is
+/// reserved for "Idle / Unconstrained".
+pub fn hit_color(h: &crate::types::BottleneckHit) -> Rgb {
+    if h.score >= 0.95 || h.kind == "gpu-throttle" {
+        CRITICAL
+    } else {
+        WARN
+    }
+}
+
+/// Color of the whole banner. Shared so the TUI and GUI can never disagree.
+pub fn banner_color(hits: &[crate::types::BottleneckHit]) -> Rgb {
+    if hits.iter().any(|h| hit_color(h) == CRITICAL) {
+        CRITICAL
+    } else if hits.is_empty() {
+        TEXT_MUTED
+    } else {
+        WARN
+    }
+}
+
 /// Crimson throttle semantics — Drew's Fix #3 (12-11): crimson is for REAL
 /// throttle reasons only. gpu-idle / app-clocks / sync-boost are
 /// informational (muted), never crimson — the GUI header used to treat ANY

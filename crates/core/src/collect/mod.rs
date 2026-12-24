@@ -1,5 +1,6 @@
 //! Collector orchestration: cross-sample state, capability badges, host info,
 //! shared state + collector thread spawn.
+pub mod amdgpu;
 pub mod cpu;
 pub mod hwmon;
 pub mod memory;
@@ -21,6 +22,7 @@ use crate::bottleneck;
 use crate::config::{Config, RING_CAP};
 use crate::logfmt::Logger;
 use crate::ring::Ring;
+use crate::session::Session;
 use crate::types::*;
 
 pub fn now_ms() -> u128 {
@@ -41,12 +43,14 @@ struct Prev {
     lane_static: HashMap<String, pci::LaneStatic>,
     lane_scan_ms: u128,
     vm: Option<memory::VmCounters>,
+    threads: processes::ThreadWatch,
     sampled_at: Option<Instant>,
 }
 
 pub struct Collector {
     cfg: Config,
     nvml: Option<nvml::Nvml>,
+    amd: Vec<amdgpu::AmdCard>,
     prev: Prev,
     host: Option<HostInfo>,
     degraded: Vec<String>,
@@ -67,11 +71,18 @@ impl Collector {
             match nvml::Nvml::open() {
                 Ok(n) => Some(n),
                 Err(e) => {
-                    degraded.push(format!("NVML unavailable: {e} — GPU panels empty"));
+                    degraded.push(format!("NVML unavailable: {e} — no NVIDIA GPU data"));
                     None
                 }
             }
         };
+        let amd = amdgpu::discover(std::path::Path::new("/sys/class/drm"));
+        if !amd.is_empty() {
+            degraded.push(
+                "AMD GPUs: PCIe throughput, throttle reasons and per-process VRAM are not available from sysfs"
+                    .to_string(),
+            );
+        }
         // DDR bandwidth via uncore PMU: probe for amd_df / uncore_imc presence.
         let has_pmu = std::path::Path::new("/sys/bus/event_source/devices/amd_df").exists()
             || std::path::Path::new("/sys/bus/event_source/devices/uncore_imc_0").exists();
@@ -86,6 +97,7 @@ impl Collector {
         Collector {
             cfg: cfg.clone(),
             nvml,
+            amd,
             prev: Prev::default(),
             host: None,
             degraded,
@@ -175,6 +187,8 @@ impl Collector {
         if let Some(n) = &self.nvml {
             gpus = n.sample_all();
         }
+        let base = gpus.len() as u32;
+        gpus.extend(self.amd.iter().enumerate().map(|(i, c)| c.sample(base + i as u32)));
         // NVLink-throughput badge: links exist but counters are N/A on this driver
         if !gpus.is_empty() && gpus.iter().any(|g| g.nvlink_total > 0) {
             if !self.degraded.iter().any(|d| d.starts_with("NVLink throughput")) {
@@ -263,8 +277,9 @@ impl Collector {
                 wrap_dropped.push(g.index);
             }
         }
-        let (procs, new_proc) = processes::sample(&mut self.prev.proc, t0, &gpus);
+        let (mut procs, new_proc) = processes::sample(&mut self.prev.proc, t0, &gpus);
         self.prev.proc = new_proc;
+        self.prev.threads.observe(&mut procs, t0);
 
         // Wrap-guard badge is per-tick only (a capability badge would persist
         // forever in self.degraded; this one disappears when the anomaly stops).
@@ -304,6 +319,8 @@ pub struct SharedState {
     pub ring: Ring<Snapshot>,
     pub latest: Mutex<Option<Snapshot>>,
     pub logger: Mutex<Option<Logger>>,
+    /// Limits and peaks since start (or since the last reset).
+    pub session: Mutex<Session>,
     /// Why logging stopped by itself (disk full, ...). Cleared on restart.
     pub log_error: Mutex<Option<String>>,
     pub stop: AtomicBool,
@@ -321,6 +338,7 @@ impl SharedState {
             ring: Ring::new(RING_CAP),
             latest: Mutex::new(None),
             logger: Mutex::new(None),
+            session: Mutex::new(Session::default()),
             log_error: Mutex::new(None),
             stop: AtomicBool::new(false),
             cfg: Mutex::new(cfg.clone()),
@@ -400,7 +418,10 @@ pub fn spawn(shared: Arc<SharedState>) -> JoinHandle<()> {
             col.set_interval(interval_ms);
             let t = Instant::now();
             let snap = col.sample_once();
-            shared.ring.push(snap.clone());
+            shared.ring.push(snap.slim());
+            if let Ok(mut s) = shared.session.lock() {
+                s.push(&snap);
+            }
             if let Ok(mut l) = shared.latest.lock() {
                 *l = Some(snap.clone());
             }

@@ -295,6 +295,7 @@ pub fn sample(
             link_max,
             temp_c: temp,
             rotational: rotational(dev),
+            stacked: dev.starts_with("dm-") || dev.starts_with("md"),
         });
     }
     out.sort_by(|a, b| a.dev.cmp(&b.dev));

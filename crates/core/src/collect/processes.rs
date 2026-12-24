@@ -63,6 +63,70 @@ fn read_io(pid: u32) -> Option<(u64, u64)> {
     Some((r?, w?))
 }
 
+/// Finds processes held back by a single thread. Reading every thread of every
+/// process each tick would be far too expensive, so only the process with the
+/// highest CPU use is inspected, and only once it uses most of a core.
+#[derive(Default)]
+pub struct ThreadWatch {
+    pid: u32,
+    ts_ms: u128,
+    ticks: HashMap<u32, u64>,
+    /// When the busiest thread first went flat out.
+    hot_since_ms: Option<u128>,
+}
+
+/// A thread has to stay flat out this long before it counts, so short bursts
+/// do not make the banner flicker.
+const HOT_THREAD_MS: u128 = 2_000;
+
+impl ThreadWatch {
+    /// Feed one reading; returns the busiest thread's CPU % once sustained.
+    fn update(&mut self, pid: u32, now_ms: u128, ticks: HashMap<u32, u64>) -> f32 {
+        if pid != self.pid {
+            *self = ThreadWatch { pid, ts_ms: now_ms, ticks, hot_since_ms: None };
+            return 0.0;
+        }
+        let dt_s = now_ms.saturating_sub(self.ts_ms) as f64 / 1000.0;
+        if dt_s <= 0.0 {
+            return 0.0;
+        }
+        let busiest = ticks
+            .iter()
+            .filter_map(|(tid, t)| self.ticks.get(tid).map(|p| t.saturating_sub(*p)))
+            .max()
+            .unwrap_or(0);
+        let pct = (busiest as f64 / dt_s).min(100.0) as f32; // USER_HZ = 100
+        // 90, not 95: at 500 ms one lost 10 ms tick is already 2%.
+        let since = if pct >= 90.0 { Some(self.hot_since_ms.unwrap_or(self.ts_ms)) } else { None };
+        self.hot_since_ms = since;
+        self.ts_ms = now_ms;
+        self.ticks = ticks;
+        match since {
+            Some(s) if now_ms.saturating_sub(s) >= HOT_THREAD_MS => pct.max(95.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Annotate the busiest process in `procs`, if it is worth a look.
+    pub fn observe(&mut self, procs: &mut [ProcSample], now_ms: u128) {
+        let Some(top) = procs.iter_mut().max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct)) else { return };
+        if top.cpu_pct < 85.0 {
+            *self = ThreadWatch::default();
+            return;
+        }
+        let mut ticks = HashMap::new();
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{}/task", top.pid)) {
+            for t in tasks.flatten() {
+                let Ok(tid) = t.file_name().to_string_lossy().parse::<u32>() else { continue };
+                if let Some((_, n, _)) = fs::read_to_string(t.path().join("stat")).ok().and_then(|s| parse_stat(&s)) {
+                    ticks.insert(tid, n);
+                }
+            }
+        }
+        top.top_thread_pct = self.update(top.pid, now_ms, ticks);
+    }
+}
+
 /// MB/s between two real io reads. 0 when there is no baseline yet, or when the
 /// counters were carried forward this tick (equal timestamps).
 pub fn io_rate_mbs(prev_bytes: u64, bytes: u64, prev_ts_ms: u128, ts_ms: u128) -> f64 {
@@ -205,6 +269,7 @@ pub fn sample(
                 .map(|i| i.to_string())
                 .collect::<Vec<_>>()
                 .join(","),
+            top_thread_pct: 0.0,
         });
     }
     // Keep top-64 offenders by CPU + IO activity, PLUS every GPU-holding
@@ -249,5 +314,22 @@ mod tests {
         assert!((io_rate_mbs(0, 50_000_000, 1_000, 6_000) - 10.0).abs() < 1e-9);
         assert_eq!(io_rate_mbs(0, 50_000_000, 0, 1_500), 0.0); // no baseline
         assert_eq!(io_rate_mbs(5, 5, 1_000, 1_000), 0.0); // carried forward
+    }
+
+    #[test]
+    fn thread_watch_needs_a_sustained_hot_thread() {
+        let t = |a: u64, b: u64| HashMap::from([(1u32, a), (2u32, b)]);
+        let mut w = ThreadWatch::default();
+        assert_eq!(w.update(9, 1_000, t(0, 0)), 0.0); // baseline
+        assert_eq!(w.update(9, 2_000, t(100, 5)), 0.0); // hot for 1 s
+        assert!(w.update(9, 3_000, t(200, 10)) >= 95.0); // hot for 2 s
+        assert_eq!(w.update(9, 4_000, t(230, 40)), 0.0); // cooled down
+        // 200% spread over many threads is not a single-thread limit
+        let mut w = ThreadWatch::default();
+        for i in 0..6u64 {
+            assert_eq!(w.update(9, 1_000 + i as u128 * 1_000, t(i * 60, i * 60)), 0.0);
+        }
+        // a different process starts over
+        assert_eq!(w.update(10, 9_000, t(900, 0)), 0.0);
     }
 }

@@ -469,6 +469,7 @@ impl Nvml {
         }
         let mut s = GpuSample {
             index: idx,
+            vendor: "NVIDIA".into(),
             ..Default::default()
         };
         let mut name_buf = [0u8; 128];
