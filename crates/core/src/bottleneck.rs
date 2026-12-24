@@ -274,7 +274,7 @@ pub fn evaluate(snap: &Snapshot) -> (Vec<BottleneckHit>, String) {
     // (Documentation/accounting/psi.rst), so it cannot be used here. Judge by
     // utilization, with PSI "some" (tasks waiting for a core) as corroboration.
     let util = c.total_pct();
-    if util >= 95.0 || (util >= 80.0 && c.psi_some_avg10 >= 25.0) {
+    if util >= 90.0 || (util >= 80.0 && c.psi_some_avg10 >= 25.0) {
         hits.push(hit(
             "cpu",
             String::new(),

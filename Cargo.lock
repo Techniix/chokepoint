@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chokepoint-core",
  "clap",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "libloading",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "chokepoint-gui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chokepoint-core",
  "eframe",

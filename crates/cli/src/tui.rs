@@ -539,7 +539,7 @@ fn view_session(f: &mut ratatui::Frame, area: Rect, ses: &Session, s: &Snapshot,
     }
     f.render_widget(Paragraph::new(peaks).block(panel("Peaks")), split[1]);
     let badges: Vec<Line> = s.degraded.iter().map(|d| Line::from(Span::styled(format!("· {d}"), muted()))).collect();
-    f.render_widget(Paragraph::new(badges).block(panel("Not available on this machine")), split[2]);
+    f.render_widget(Paragraph::new(badges).block(panel("Notes for this machine")), split[2]);
 }
 
 // ---------- view 1: GPUs + PCIe lanes ----------
@@ -595,7 +595,9 @@ fn view_gpus(
                     fmt_bytes(g.vram_total)
                 )),
                 txt(fmt_temp(g.temp_c, unit)),
-                txt(if g.power_w >= 0.0 {
+                txt(if g.power_w >= 0.0 && g.power_limit_w <= 0.0 {
+                    format!("{:.0}W", g.power_w)
+                } else if g.power_w >= 0.0 {
                     format!("{:.0}/{:.0}W", g.power_w, g.power_limit_w)
                 } else {
                     "n/a".to_string()

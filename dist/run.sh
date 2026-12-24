@@ -4,6 +4,7 @@
 DIR="$(cd "$(dirname "$0")" && pwd)"
 case "${1:-}" in
     --gui)
+        shift
         exec "$DIR/chokepoint-gui" "$@"
         ;;
     *)
